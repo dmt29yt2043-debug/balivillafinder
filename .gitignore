@@ -1,0 +1,17 @@
+var/
+__pycache__/
+tests/__pycache__/
+mac/whatsapp-reader
+mac/screenshot-text
+.DS_Store
+mac/whatsapp-sender
+.env
+.env.*
+*.pem
+*.key
+*.sqlite
+*.sqlite-*
+google-client.json
+google-token.json
+Отчёт по поиску*.md
+Проверка Bali Villa Scout.md

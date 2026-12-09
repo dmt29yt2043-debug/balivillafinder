@@ -1,0 +1,15 @@
+{$SCOUT_DOMAIN} {
+    basic_auth {
+        {$SCOUT_USER} {$SCOUT_PASSWORD_HASH}
+    }
+    header Cache-Control "private, no-store"
+    header X-Robots-Tag "noindex, nofollow"
+    reverse_proxy 127.0.0.1:18767 {
+        header_up -Authorization
+        header_up X-Scout-Proxy {$VILLA_PROXY_KEY}
+    }
+    handle_errors {
+        @disconnected expression `{err.status_code} in [502, 503, 504]`
+        respond @disconnected "Нет связи с Mac. Панель появится, когда компьютер снова будет в сети." 503
+    }
+}

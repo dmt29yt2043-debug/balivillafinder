@@ -1,0 +1,45 @@
+{
+  "manifest_version": 3,
+  "name": "Виллы · чтение рабочих вкладок",
+  "version": "1.2.1",
+  "description": "Читает только отмеченные карточки и переписки и передаёт их локальному помощнику.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8766/*",
+    "https://www.facebook.com/marketplace/item/*",
+    "https://*.fbcdn.net/*",
+    "https://web.whatsapp.com/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.facebook.com/*",
+        "https://www.messenger.com/*",
+        "https://web.whatsapp.com/*"
+      ],
+      "js": [
+        "reader.js",
+        "market.js",
+        "writer.js"
+      ]
+    },
+    {
+      "matches": [
+        "http://127.0.0.1:8766/*"
+      ],
+      "js": [
+        "panel.js"
+      ]
+    }
+  ]
+}

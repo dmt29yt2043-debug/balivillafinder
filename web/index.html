@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="villa-ui-revision" content="__UI_REVISION__">
+<title>Bali Villa Scout</title><link rel="icon" href="/scout-icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/area.css"><link rel="stylesheet" href="/progress.css"><link rel="stylesheet" href="/scout.css"><script defer src="/area.js"></script><script defer src="/area-view.js"></script><script defer src="/screenshot.js"></script><script defer src="/progress.js"></script><script defer src="/app.js"></script><script defer src="/inbox.js"></script>
+<body><main><header class="scout-header"><h1><picture><source media="(max-width:650px)" srcset="/scout-mark.svg"><img src="/scout-logo.svg" alt="Bali Villa Scout"></picture></h1>
+<div class="scout-tools" role="group" aria-label="Действия">
+  <div class="scout-action-group">
+    <button id="refresh" class="tool-icon" type="button" aria-label="Обновить чаты" title="Обновить чаты" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 7V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1v4l5-4"/><path class="action-accent" d="M13 11a4.7 4.7 0 1 1-1.4 4M13 8v3.5h3.5"/></svg>
+    </button>
+    <button id="start-run" class="tool-icon" type="button" aria-label="Найти новые объявления" title="Найти новые объявления" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h6M7.5 7h6m-6 4h4"/><path class="action-accent" d="M14 12a4 4 0 1 1-1.2 4M14 9v3.5h3.5"/></svg>
+    </button>
+    <button id="stop-run" class="tool-icon" type="button" aria-label="Остановить" title="Остановить" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8 8 8m0-8-8 8"/></svg>
+    </button>
+  </div>
+  <details id="run-progress" hidden>
+    <summary aria-controls="activity-report"><span>Логи</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+    <div id="activity-report">
+      <section class="log-section" aria-labelledby="search-log-title">
+        <h2 id="search-log-title">Поиск объявлений</h2>
+        <div id="run-report" aria-live="polite"></div>
+      </section>
+      <section class="log-section" aria-labelledby="chat-log-title">
+        <div class="chat-log-heading"><h2 id="chat-log-title">Чаты</h2><time id="chat-log-time" hidden></time></div>
+        <div id="chat-report" aria-live="polite"></div>
+      </section>
+    </div>
+  </details>
+</div></header>
+<nav id="tabs" aria-label="Разделы"></nav><p id="feedback" role="status"></p><section id="view"></section>
+</main></body></html>

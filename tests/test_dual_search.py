@@ -134,21 +134,93 @@ class DualSearch(unittest.TestCase):
             self.assertFalse(state["drafts"])
 
     def test_shared_facebook_limit_does_not_limit_feed(self):
-        for _ in range(5):self.assertTrue(self.call('original',self.item['url'])['open'])
+        for i in range(5):
+            url=self.item['url'].replace('7654321',str(7654321+i))
+            self.assertTrue(self.call('original',url)['open'])
+            self.assertFalse(self.call('original',url.replace('/posts/','/permalink/'))['open'])
         for i in range(10):self.assertTrue(self.call('reserve',str(101+i))['open'])
         self.assertFalse(self.call('reserve','301')['open'])
+        self.assertFalse(self.app.bridge_call('reserve-listing',dict(run=self.run_id,url="https://www.facebook.com/marketplace/item/301/"))['open'])
         self.assertFalse(self.call('original',self.item['url'])['open'])
         self.assertEqual(self.call('hit-import',item={'items':[self.item]})['results'],['added'])
         self.app.action('work','stop-run',{})
         with self.assertRaises(ValueError):self.call('original',self.item['url'])
 
+    def test_service_pause_and_first_contacts_apply_across_runs(self):
+        from service_limits import restrict,restriction
+        from outreach import wait_reason,prior_inquiry
+        from core import now
+        with self.app.db('work') as db:
+            restrict(db,'messenger','Account verification required')
+            for i in range(5):
+                key=str(i)
+                db.execute("INSERT INTO drafts(id,channel,thread,villa,state,stamp) VALUES(?,'whatsapp',?,?,'sent',?)",(key,key,key,now()))
+                db.execute("INSERT INTO manual_replies(id,expires) VALUES(?,?)",(key,now()))
+                db.execute("INSERT INTO browser_outreach VALUES(?,'old-run',1)",(key,))
+            self.assertEqual(wait_reason(db,'telegram'),('',''))
+            self.assertFalse(restriction(db,'telegram'))
+        self.assertFalse(self.call('source','Seseh')['open'])
+        self.assertFalse(self.call('reserve','555')['open'])
+        self.assertTrue(self.call('source','HitHouse')['source_url'])
+        with self.app.db('work') as db:
+            set_running(db,False)
+            set_running(db,True)
+            self.assertIn('Account verification',restriction(db,'messenger'))
+            self.assertTrue(prior_inquiry(db,'new','0'))
+
+    def test_scheduled_refresh_skips_closed_threads_but_manual_checks_them(self):
+        from browser_inbox import make_plan
+        from core import bind,now
+        import json
+        self.call('hit-import',item={'items':[self.item]})
+        thread='6280000000001'
+        with self.app.db('work') as db:
+            vid=db.execute("select id from villas").fetchone()[0]
+            bind(db,'whatsapp',thread,vid)
+            ingest(db,dict(channel='whatsapp',thread=thread,villa=vid,stamp=now(),direction='out',body='Hello'),history=True)
+            db.execute("update villas set closed=1")
+            for job,scheduled,expected in [('auto',True,False),('manual',False,True)]:
+                db.execute("insert into chat_refresh(id,started) values(?,?)",(job,now()))
+                make_plan(db,self.run_id,job,scheduled)
+                targets=db.execute("select targets from browser_inbox_plan where job=? and channel='whatsapp'",(job,)).fetchone()[0]
+                self.assertEqual(thread in json.loads(targets),expected)
+
+    def test_open_card_syncs_archive_and_keeps_failed_reply_separate_from_inquiry(self):
+        from core import bind,now
+        from inbox import queue_reply
+        self.call('hit-import',item={'items':[self.item]})
+        phone='6280000000021'
+        with self.app.db('work') as db:
+            vid=db.execute("select id from villas").fetchone()[0]
+            bind(db,'whatsapp',phone,vid)
+            db.execute("update search_cards set review='contacted'")
+            first=queue_reply(db,vid,'whatsapp',phone,'Is it available?','first-inquiry')
+            db.execute("insert into browser_outreach values(?,?,1)",(first,self.run_id))
+            failed=queue_reply(db,vid,'whatsapp',phone,'thank you','failed-reply')
+            db.execute("update drafts set state='sent' where id=?",(first,))
+            db.execute("update drafts set state='failed' where id=?",(failed,))
+        msg=dict(channel='whatsapp',thread=phone,stamp=now(),direction='in',body='There is little traffic.',external_id='wa:receipt')
+        with patch('refresh.archive_read',return_value=({phone:[msg]},[])) as archive:
+            for _ in range(2):
+                result=self.app.action('work','villa-detail',{'villa':vid})
+                self.assertEqual(result['messages'][-1]['body'],msg['body'])
+                self.assertTrue(result['archive_checked'])
+                self.assertFalse(result['inquiry_preview'])
+                self.assertEqual(next(r for r in result['replies'] if r['id']==failed)['state'],'failed')
+            self.assertEqual(archive.call_count,1)
+            self.assertEqual(archive.call_args.args[0],[phone])
+
     def test_source_photo_belongs_to_this_property(self):
         bad=dict(self.item,photo_urls=['https://example.com/map.png'])
         with self.assertRaises(ValueError):self.call('hit-import',item={'items':[bad]})
         text=first_message(dict(title='Room',url='',area='Seseh'),True,None)
-        for token in ['from now through December 17','young child','monthly rent','two full months','extend']:
+        for token in ['from now through December 17','six-month-old daughter','monthly rent','two full months','extend']:
             self.assertIn(token,text)
         self.assertNotIn('December 15',text)
+        for term in ('','yearly','long'):
+            room=dict(title='Room',url='',area='Seseh')
+            self.assertIn('Would the three of us be welcome in this room?',first_message(room,True,None,term))
+            self.assertNotIn('daughter',first_message(room,False,None,term))
 
     def test_confirmation_requires_receipt_and_is_idempotent(self):
         import inbox

@@ -31,6 +31,7 @@ def unique_name(phone):
     return ""
 
 def dispatch(app,key):
+    from service_limits import restriction
     global _active_process
     with _native_lock:
         with app.db("work") as db:
@@ -39,6 +40,11 @@ def dispatch(app,key):
             row=db.execute("""SELECT d.*,r.expires FROM drafts d JOIN manual_replies r ON d.id=r.id
                    WHERE d.id=? AND d.channel='whatsapp' AND d.state='armed' AND r.expires>?""",(key,now())).fetchone()
             if not row:return
+            held=restriction(db,"whatsapp")
+            if held:
+                db.execute("UPDATE drafts SET state='failed' WHERE id=?",(key,))
+                db.execute("UPDATE manual_replies SET error=? WHERE id=?",(held,key))
+                return
             phone=row["thread"]
             if db.execute("SELECT 1 FROM drafts WHERE channel='whatsapp' AND thread=? AND state IN ('inflight','uncertain')",(phone,)).fetchone():return
             db.execute("UPDATE drafts SET state='inflight' WHERE id=?",(key,))
@@ -48,6 +54,10 @@ def dispatch(app,key):
             with app.db("work") as db, _process_lock:
                 state=db.execute("SELECT state FROM drafts WHERE id=?",(key,)).fetchone()
                 if setting(db,"contact_transport")=="browser" or setting(db,"paused")=="1" or not state or state[0]!="inflight":return
+                if restriction(db,"whatsapp"):
+                    db.execute("UPDATE drafts SET state='failed' WHERE id=?",(key,))
+                    db.execute("UPDATE manual_replies SET error=? WHERE id=?",(restriction(db,"whatsapp"),key))
+                    return
                 process=subprocess.Popen([str(HELPER)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
                 _active_process=process
             try:
@@ -83,6 +93,6 @@ def open_draft(db,vid,phone,body):
     from inbox import contacts,PHONE
     if not PHONE.fullmatch(phone) or {"channel":"whatsapp","thread":phone} not in contacts(db,vid):
         raise ValueError("Номер не привязан к вилле")
-    if not isinstance(body,str) or not 0<len(body.strip())<=4000:raise ValueError("Введите текст ответа")
-    subprocess.run(["/usr/bin/open","-a","WhatsApp","whatsapp://send?"+urlencode({"phone":phone,"text":body.strip()})],check=True,timeout=8)
+    if not isinstance(body,str) or not body.strip() or len(body)>4000:raise ValueError("Введите текст ответа")
+    subprocess.run(["/usr/bin/open","-a","WhatsApp","whatsapp://send?"+urlencode({"phone":phone,"text":body})],check=True,timeout=8)
     return {"opened":True}

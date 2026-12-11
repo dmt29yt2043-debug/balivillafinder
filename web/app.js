@@ -17,6 +17,18 @@ const title=t=>el("h2",{},t);
 const muted=t=>el("p",{class:"sub"},t);
 const empty=t=>el("p",{class:"empty"},t);
 const link=(url,label)=>/^https?:\/\//i.test(url||"")?el("a",{href:url,target:"_blank",rel:"noreferrer"},label):null;
+function messageText(body){
+  const text=String(body??""),parts=[];
+  let start=0;
+  for(const match of text.matchAll(/https?:\/\/[^\s<>"«»]+/gi)){
+    const raw=match[0].replace(/[.,;:!?…\])}]+$/u,"");
+    const url=SearchArea.parse(raw).url;
+    if(!url)continue;
+    parts.push(text.slice(start,match.index),link(url,raw));
+    start=match.index+raw.length;
+  }
+  return [...parts,text.slice(start)];
+}
 const flag=(t,c)=>el("span",{class:"flag "+(c||"")},t);
 const day=s=>String(s||"").replace("T"," ").slice(0,16);
 const publishedFormatter=new Intl.DateTimeFormat("ru-RU",{day:"numeric",month:"short",timeZone:"UTC"});
@@ -26,9 +38,11 @@ function shortPublished(value){
   return Number.isNaN(date.getTime())?"":publishedFormatter.format(date).replace(/\.$/,"");
 }
 const states={unsuitable:"Не подошла",unknown:"Доступность неизвестна",available:"Свободна",unavailable:"Недоступна",offered:"На согласовании",reserved:"Резерв",recorded:"Резерв в Google",calendar_pending:"Проверяем календарь",revoked:"Отменено",cancelled:"Отменено",declined:"Просмотр отклонён",reschedule:"Ищем другое время",conflict:"Конфликт",waiting:"Ждём ответа",none:"",draft:"Черновик",superseded:"Устарел",confirmed_existing:"Согласовано ранее"};
-const reviewLabels={new:"Новые",yearly:"Yearly",thinking:"Подумать",contacted:"Переписка",verify:"Уточняется",rejected:"Отклонены",excluded:"Вне условий"};
+const reviewLabels={new:"Новые",yearly:"Yearly",thinking:"Подумать",contacted:"Переписка",agreed:"Просмотр",verify:"Уточняется",rejected:"Отклонены",excluded:"Вне условий"};
 states.rented="Уже сдана";
 function isRented(v){return v.available==="unavailable"&&v.next_step===states.rented}
+function agreedViewing(v){return v&&!v.closed&&(v.agreed_start||v.manual_viewing||["confirmed","confirmed_existing"].includes(v.visit))}
+function viewingBadge(v){return agreedViewing(v)?flag("Просмотр согласован","green"):null}
 let catalogScope="all", catalogDecision="all";
 const sections=[
   ["Подбор",shortlist,"Карточки по этапам отбора","M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z","m16.5 7.5-3 6-6 3 3-6 6-3Z"],
@@ -58,10 +72,38 @@ async function action(cmd,data={},refresh=true){
     if(refresh)await load();return result;
   }catch(e){notice(e.message);throw e}
 }
-function go(to){tab=to;notice("");render();if(to==="Предложения")load().catch(e=>notice(e.message))}
-async function load(){
-  const requestedMode=mode,data=await req("/api/state?mode="+mode);if(requestedMode!==mode)return;
-  s=data;render();
+function go(to){
+  tab=to;notice("");
+  if(s.compact&&to!=="Подбор"){
+    $("#view").replaceChildren(muted("Загружаем…"));
+    renderNavigation();
+    load().catch(e=>notice(e.message));return;
+  }
+  render();
+  if(["Предложения","Вся переписка","Задания"].includes(to))load().catch(e=>notice(e.message));
+}
+let statusSequence=0,appliedStatus=0,latestLoad=0;
+let shortlistTag="";
+let villasById=new Map();
+async function load({unchanged=false}={}){
+  const seq=++statusSequence;latestLoad=seq;
+  const compact=mode==="work"&&location.protocol==="https:"&&tab==="Подбор";
+  const path="/api/state?mode="+mode+(compact?"&view=shortlist":"");
+  let data,etag;
+  if(compact){
+    const result=await fetch(path,{headers:unchanged&&s?.compact&&shortlistTag?{"If-None-Match":shortlistTag}:{}});
+    if(result.status===304)return;
+    if([502,503,504].includes(result.status))throw Error("Нет связи с Mac. Подключение восстановится, когда компьютер будет в сети.");
+    data=await result.json();
+    if(!result.ok)throw Error(data.error||"Ошибка запроса");
+    etag=result.headers.get("ETag");
+  }else data=await req(path);
+  if(seq!==latestLoad)return;
+  shortlistTag=etag||"";
+  if(s&&seq<appliedStatus){
+    data.search_progress=s.search_progress;data.refresh=s.refresh;data.paused=s.paused;data.run_id=s.run_id;
+  }else appliedStatus=seq;
+  s=data;villasById=new Map(s.villas.map(v=>[v.id,v]));render();
 }
 let startRequest=false,refreshRequest=false;
 function refreshPending(report){
@@ -69,9 +111,39 @@ function refreshPending(report){
 }
 function updateChatButton(){
   const pending=refreshPending(s?.refresh);
-  const busy=refreshRequest||(!s?.paused&&pending);
+  const standalone=s?.contact_transport==="browser"&&mode==="work";
+  const busy=refreshRequest||(pending&&(standalone||!s?.paused));
   $("#refresh").setAttribute("aria-busy",String(busy));
-  $("#refresh").disabled=Boolean(s?.paused||busy);
+  $("#refresh").disabled=Boolean((s?.paused&&!standalone)||busy);
+}
+function openSchedule(){
+  const dialog=el("dialog",{class:"schedule-dialog","aria-label":"Частота обновления"});
+  dialog.append(box("row",el("h2",{},"Частота обновления"),btn("Закрыть",()=>dialog.close())));
+  const choices=[[0,"Вручную"],[2,"Каждые 2 минуты"],[5,"Каждые 5 минут"],[10,"Каждые 10 минут"],[15,"Каждые 15 минут"],
+    [30,"Каждые 30 минут"],[60,"Каждый час"],[120,"Каждые 2 часа"],[240,"Каждые 4 часа"]];
+  for(const [kind,label] of [["chats","Обновлять чаты"],["search","Искать объявления"]]){
+    const select=el("select",{},choices.map(([value,name])=>el("option",{value},name)));
+    const hint=el("small",{class:"sub",role:"status"});
+    const show=(setting)=>{
+      select.value=String(setting.minutes);
+      hint.textContent=setting.next?"Следующая проверка в "+new Date(setting.next).toLocaleTimeString("ru-RU",{timeZone:"Asia/Makassar",hour:"2-digit",minute:"2-digit"})+" по Бали":"";
+    };
+    show(s.update_schedule[kind]);
+    select.onchange=async()=>{
+      select.disabled=true;
+      try{s.update_schedule=await action("update-schedule",{kind,minutes:Number(select.value)},false);show(s.update_schedule[kind]);paintSchedule()}
+      catch(e){show(s.update_schedule[kind]);hint.textContent=e.message}
+      finally{select.disabled=false}
+    };
+    dialog.append(el("label",{},label,select),hint);
+  }
+  dialog.append(muted("Расписание работает, пока Mac включён и подключён к интернету."));
+  document.body.append(dialog);dialog.onclose=()=>dialog.remove();dialog.showModal();
+}
+$("#schedule-button").onclick=openSchedule;
+function paintSchedule(){
+  const b=$("#schedule-button");b.disabled=!s?.update_schedule;b.hidden=mode==="demo";
+  b.classList.toggle("scheduled",Object.values(s?.update_schedule||{}).some(v=>v.minutes>0));
 }
 for(const command of ["start-run","stop-run"]){
   $("#"+command).onclick=async event=>{
@@ -126,7 +198,8 @@ function villaSource(v,pin){
   const gallery=v.photos?.find(photo=>photo.source&&photo.source!==pin);
   return gallery?link(gallery.source,"Фото виллы"):null;
 }
-const pendingOffers=()=>s.villas.filter(v=>(v.offer_review==="pending"||v.viewing_question)&&!v.closed);
+const visibleOffers=()=>s.villas.filter(v=>v.viewable&&!v.offer_deferred);
+const pendingOffers=()=>visibleOffers().filter(v=>v.offer_review==="pending"||v.viewing_question);
 function rejectButton(v,p){
   return btn("Отклонить",()=>{
     const dlg=el("dialog",{class:"reject-dialog","aria-label":p?"Отклонить просмотр":"Отклонить предложение"});
@@ -166,22 +239,34 @@ function offerButtons(v){
 function offers(){
   const pending=pendingOffers().sort((a,b)=>Number(!!b.viewing_question)-Number(!!a.viewing_question));
   const pendingIds=new Set(pending.map(v=>v.id));
-  const declined=new Set(s.search_cards.filter(c=>c.review==="rejected").map(c=>c.villa));
-  const available=s.villas.filter(v=>v.available==="available"&&!v.closed&&!declined.has(v.id)&&!pendingIds.has(v.id)&&(!v.alternative||v.offer_review==="accepted"));
-  const watch=mode==="work"?el("label",{class:"check"},el("input",{type:"checkbox",checked:s.offer_watch,onchange:e=>action("watch-offers",{enabled:e.target.checked}).catch(()=>{})}),"Проверять новые сообщения каждые 2 минуты"):null;
-  const cards=[...pending,...available].map(v=>{
+  const available=visibleOffers().filter(v=>!pendingIds.has(v.id));
+  const watch=mode==="work"?btn("Частота обновления чатов",openSchedule):null;
+  const held=s.villas.filter(v=>v.viewable&&v.offer_deferred);
+  const card=v=>{
     const needsReply=pendingIds.has(v.id);
+    const preview=v.offer_preview;
+    const think=btn(v.offer_deferred?"Вернуть в предложения":"Подумать",async()=>{
+      think.disabled=true;
+      try{
+        const item=s.search_cards.find(c=>c.villa===v.id);
+        if(item)await action("search-review",{villa:v.id,choice:v.offer_deferred?"new":"thinking"});
+        else await action("review-offer",{villa:v.id,choice:v.offer_deferred?"resume":"defer"});
+      }catch(err){notice(err.message)}finally{think.disabled=false}
+    },"thinking-button");
     const request=btn("Договориться о просмотре",async()=>{
       try{await action("request-viewing",{villa:v.id});await openVilla(v)}catch{}
     },"primary");
-    return villaTile(v,photoPair(v),box("row",v.available==="available"?flag("Свободна","green"):null,
+    return villaTile(v,photoPair(v),box("row",flag(v.available==="available"?"Свободна":"Есть время просмотра","green"),viewingBadge(v),
       needsReply?flag(v.viewing_question?"Ждёт ответа о времени":"Предложение агента","gold"):null),
       el("h3",{},btn(v.title,()=>openVilla(v),"villa-heading")),el("p",{},[v.area,v.price].filter(Boolean).join(" · ")),
-      v.viewing_question||v.offer_message?el("blockquote",{class:"offer-quote"},v.viewing_question||v.offer_message):null,
+      preview?el("blockquote",{class:"offer-quote"},el("strong",{},preview.direction==="out"?"Вы":"Агент"),
+        preview.state?" · "+(replyState[preview.state]||preview.state):"", " · ",messageText(preview.body)):null,
       box("row",btn("Открыть переписку",()=>openVilla(v)),villaSource(v,v.pin)),
-      needsReply?(v.viewing_question?rejectButton(v):offerButtons(v)):box("row",request));
-  });
-  return [title("Предложения"),watch,cards.length?box("grid",cards):empty("Здесь появятся свободные виллы и предложения агентов."),rejectedHistory()];
+      box("row",v.offer_deferred?null:needsReply?(v.viewing_question?rejectButton(v):offerButtons(v)):agreedViewing(v)?null:request,think));
+  };
+  const cards=[...pending,...available].sort((a,b)=>Number(b.available==="available")-Number(a.available==="available")).map(card);
+  return [title("Предложения"),watch,cards.length?box("grid",cards):!held.length?empty("Пока нет вилл с подтверждённой доступностью или предложенным временем просмотра."):null,
+    held.length?el("details",{},el("summary",{},"Подумать · "+held.length),box("grid",held.map(card))):null,rejectedHistory()];
 }
 function offerNotice(){
   const count=pendingOffers().length;
@@ -189,11 +274,16 @@ function offerNotice(){
     box("grid",pendingOffers().map(v=>box("card",el("h3",{},btn(v.title,()=>openVilla(v),"villa-heading")),villaSource(v,v.pin),
       v.viewing_question?box("row",btn("Открыть переписку",()=>openVilla(v)),rejectButton(v)):offerButtons(v))))):null;
 }
+function viewingLabel(p){
+  if(p.state==="confirmed"||(p.state==="reserved"&&p.detail==="Ранее согласовано в переписке"))return "Просмотр согласован";
+  return p.arrival_end&&p.state==="reserved"?"Ждём подтверждения продавца":states[p.state]||p.state;
+}
+function viewingTime(p){return day(p.start)+(p.arrival_end?"–"+p.arrival_end.slice(11,16):"")+" · Бали"}
 function viewing(p){
   const villa=s.villas.find(v=>v.id===p.villa);
   const earlier=p.state==="reserved"&&p.detail==="Ранее согласовано в переписке";
   const channel=channelName[p.channel];
-  const label=earlier||p.state==="confirmed"?"Просмотр согласован":states[p.state]||p.state;
+  const label=viewingLabel(p);
   const phone=p.phone||"", number=phone.replace(/\D/g,"");
   const contact=channel?[channel,p.agent,phone].filter(Boolean).join(" · "):[p.agent,phone].filter(Boolean).join(" · ");
   const chat=p.channel==="whatsapp"&&number?"https://wa.me/"+number:
@@ -206,7 +296,7 @@ function viewing(p){
     villa.next_step?muted(villa.next_step):null,
     villa.sheetrow?muted("Строка "+villa.sheetrow+" в таблице"):null):null;
   const photos=photoPair(villa||p);
-  const c=box("card",flag(label,earlier||p.state==="confirmed"?"green":"gold"),el("h3",{},day(p.start)+" · Бали"),
+  const c=box("card",flag(label,earlier||p.state==="confirmed"?"green":"gold"),el("h3",{},viewingTime(p)),
     el("p",{},p.title),photos,source,details,el("p",{class:"visit-contact"},contact||"Контакт пока не указан"),
     !channel?muted("Канал переписки пока не указан"):null,p.detail&&!earlier?muted(p.detail):null,
     box("row",link(chat,"Открыть "+channel),link(p.pin,"Карта")));
@@ -239,6 +329,21 @@ function overview(){
     box("line",el("h3",{},"Последние действия")),s.activity.length?table(["Агент","Время Бали","Действие"],s.activity.slice(0,8).map(a=>[a.agent,day(a.stamp),a.detail])):empty("Журнал пуст.")];
 }
 function table(headers,rows){return box("scroll",el("table",{},el("thead",{},el("tr",{},headers.map(h=>el("th",{},h)))),el("tbody",{},rows.map(r=>el("tr",{},r.map(x=>el("td",{class:"wrap"},x)))))))}
+function bindGallerySwipe(frame,move){
+  let start=null,swiped=false;
+  frame.addEventListener("touchstart",e=>{
+    start=e.touches.length===1?e.touches[0]:null;swiped=false;
+  },{passive:true});
+  frame.addEventListener("touchend",e=>{
+    const end=e.changedTouches[0];
+    if(start&&end){const dx=end.clientX-start.clientX,dy=end.clientY-start.clientY;
+      if(Math.abs(dx)>45&&Math.abs(dx)>Math.abs(dy)*1.5){move(dx<0?1:-1);swiped=true}
+    }
+    start=null;
+  },{passive:true});
+  frame.addEventListener("touchcancel",()=>{start=null});
+  frame.addEventListener("click",e=>{if(swiped){swiped=false;e.preventDefault();e.stopPropagation()}},true);
+}
 function photoCarousel(v,index,dialog,expanded=false,onChange=null){
   const photos=v.photos;
   const image=el("img",{referrerpolicy:"no-referrer",draggable:false});
@@ -248,41 +353,36 @@ function photoCarousel(v,index,dialog,expanded=false,onChange=null){
   image.onerror=()=>{image.hidden=true;failure.hidden=false};
   const count=el("span",{class:"gallery-count","aria-live":"polite","aria-atomic":"true"});
   const source=el("span",{});
+  const size=expanded?"original":"view";
+  let direction=1;
+  function preload(){
+    if(dialog.open)warmPhotos(photos,index,size,[direction]);
+  }
+  image.onload=preload;
   function show(next){
     index=(next+photos.length)%photos.length;
     const photo=photos[index];
-    image.alt="Фото "+(index+1)+" · "+v.title;
-    image.hidden=false;failure.hidden=true;image.src=photo.url;
-    count.textContent=(index+1)+" / "+photos.length;
-    warmPhotos(photos,index);
+    image.alt=(photo.kind==="video_frame"?"Кадр из видео":"Фото "+(index+1))+" · "+v.title;
+    image.hidden=false;failure.hidden=true;image.fetchPriority="high";image.src=photoUrl(photo.url,size);
+    count.textContent=photo.kind==="video_frame"?"Кадр из видео":(index+1)+" / "+photos.length;
     if(expanded)source.replaceChildren(...[link(photo.source||v.url,"Источник фото")].filter(Boolean));
     if(onChange)onChange(index);
+    preload();
   }
   full.onclick=()=>openPhotoViewer(v,index,show);
   if(photos.length>1){
     for(const [direction,label,icon] of [[-1,"Предыдущее фото","❮"],[1,"Следующее фото","❯"]]){
       frame.append(el("button",{type:"button",class:"gallery-arrow "+(direction<0?"prev":"next"),"aria-label":label,
-        title:label,onclick:()=>show(index+direction)},icon));
+        title:label,onclick:()=>move(direction)},icon));
     }
+    function move(step){direction=step;show(index+step)}
     dialog.addEventListener("keydown",e=>{
       if(e.altKey||e.ctrlKey||e.metaKey||e.shiftKey||e.target.closest("input,textarea,select,[contenteditable=true]"))return;
       if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
-        e.preventDefault();show(index+(e.key==="ArrowLeft"?-1:1));
+        e.preventDefault();move(e.key==="ArrowLeft"?-1:1);
       }
     });
-    let start=null,swiped=false;
-    frame.addEventListener("touchstart",e=>{
-      start=e.touches.length===1?e.touches[0]:null;swiped=false;
-    },{passive:true});
-    frame.addEventListener("touchend",e=>{
-      const end=e.changedTouches[0];
-      if(start&&end){const dx=end.clientX-start.clientX,dy=end.clientY-start.clientY;
-        if(Math.abs(dx)>45&&Math.abs(dx)>Math.abs(dy)*1.5){show(index+(dx<0?1:-1));swiped=true}
-      }
-      start=null;
-    },{passive:true});
-    frame.addEventListener("touchcancel",()=>{start=null});
-    frame.addEventListener("click",e=>{if(swiped){swiped=false;e.preventDefault();e.stopPropagation()}},true);
+    bindGallerySwipe(frame,move);
   }
   show(index);
   return el("section",{class:"card-gallery","aria-label":"Фотографии виллы"},frame,box("gallery-caption",count,source));
@@ -301,10 +401,11 @@ function dismissDialogOnBackground(dialog,close){
 }
 function openPhotoViewer(v,index,onChange){
   const dlg=el("dialog",{class:"villa-photo","aria-label":"Увеличенные фотографии"});
-  const close=()=>dlg.close();
-  dlg.append(photoCarousel(v,index,dlg,true,onChange),box("dialog-close-strip",btn("Закрыть",close)));
+  let selected=index;
+  const close=()=>{onChange(selected);dlg.close()};
+  dlg.append(photoCarousel(v,index,dlg,true,value=>{selected=value}),box("dialog-close-strip",btn("Закрыть",close)));
   dismissDialogOnBackground(dlg,close);
-  document.body.append(dlg);dlg.onclose=()=>dlg.remove();dlg.showModal();
+  document.body.append(dlg);dlg.oncancel=event=>{event.preventDefault();close()};dlg.onclose=()=>dlg.remove();dlg.showModal();
 }
 function listingMapFigure(v,compact=false){
   if(!v.facebook_map)return null;
@@ -313,16 +414,44 @@ function listingMapFigure(v,compact=false){
   return el("figure",{class:compact?"listing-map-preview compact":"listing-map-preview"},picture);
 }
 const coverIndices=new Map();
-const warmedPhotos=new Set();
-function warmPhotos(photos,index){
-  for(const n of [1,-1]){
-    const url=photos[(index+n+photos.length)%photos.length]?.url;
-    if(!url||photos.length<2||warmedPhotos.has(url))continue;
-    warmedPhotos.add(url);
-    const img=new Image();
-    img.referrerPolicy="no-referrer";
-    img.onerror=()=>warmedPhotos.delete(url);
+// Retain a bounded set of decoded neighbors across swipes and list refreshes.
+const warmedPhotos=new Map();
+const visibleCoverWarmers=new WeakMap();
+const coverObserver=new IntersectionObserver(entries=>{
+  for(const {target,isIntersecting} of entries){
+    if(isIntersecting)visibleCoverWarmers.get(target)?.();
+  }
+},{threshold:0.2});
+function photoUrl(url,size){
+  const revision=url.match(/^\/photos\/work\/([a-f0-9]{24})\/(\d+)\?v=([a-f0-9]{24}|base)$/);
+  if(size!=="original"&&revision&&location.protocol==="https:")return "/scout-preview/"+revision.slice(1).join("/")+"/"+size;
+  return size!=="original"&&url.startsWith("/photos/")?url+(url.includes("?")?"&":"?")+"preview="+size:url;
+}
+function setCoverPhoto(img,url){
+  if(url.startsWith("/photos/")){
+    const phone=matchMedia("(max-width:650px)").matches;
+    img.sizes=phone?"93vw":"(max-width:990px) 46vw, min(31vw, 425px)";
+    const width=phone?640:800;
+    img.srcset=photoUrl(url,480)+" 480w, "+photoUrl(url,width)+" "+width+"w";
+    img.src=photoUrl(url,width);
+  }else{
+    img.removeAttribute("srcset");
     img.src=url;
+  }
+}
+function warmPhotos(photos,index,size,offsets){
+  if(photos.length<2||document.hidden||navigator.connection?.saveData)return;
+  for(const offset of offsets){
+    const neighbor=(index+offset+photos.length)%photos.length;
+    if(neighbor===index)continue;
+    const url=photos[neighbor].url,key=size+":"+url;
+    if(warmedPhotos.has(key))continue;
+    const img=new Image();
+    img.referrerPolicy="no-referrer";img.fetchPriority="low";
+    warmedPhotos.set(key,img);
+    if(warmedPhotos.size>24)warmedPhotos.delete(warmedPhotos.keys().next().value);
+    if(size==="cover")setCoverPhoto(img,url);else img.src=photoUrl(url,size);
+    img.decode().catch(()=>{if(warmedPhotos.get(key)===img)warmedPhotos.delete(key)});
   }
 }
 function thinkingButton(card,afterChange,onError=notice){
@@ -370,30 +499,43 @@ function photoPair(v){
   const photos=v.photos||[];
   let index=Math.min(coverIndices.get(v.id)||0,Math.max(0,photos.length-1));
   const cover=box("listing-cover");
-  const open=btn("",()=>openVilla(v,null,index),"cover-open");
+  const open=btn("",()=>openVilla(v,null,index,false),"cover-open");
   const img=el("img",{alt:v.title,loading:"lazy",referrerpolicy:"no-referrer"});
-  const missing=el("span",{class:"cover-missing"},photos.length?"Фото временно недоступно":"Фото не опубликованы");
+  const missing=el("span",{class:"cover-missing"},photos.length?"Фото временно недоступно":"Пока нет фото");
   const count=el("span",{class:"cover-count"});
   function show(at){
     index=(at+photos.length)%photos.length;coverIndices.set(v.id,index);
     img.hidden=false;missing.hidden=true;
-    img.src=photos[index].url;
-    count.textContent=(index+1)+" / "+photos.length;
-    open.setAttribute("aria-label","Открыть карточку · "+v.title+" · фото "+(index+1));
+    setCoverPhoto(img,photos[index].url);
+    count.textContent=photos[index].kind==="video_frame"?"Кадр из видео":(index+1)+" / "+photos.length;
+    open.setAttribute("aria-label","Открыть карточку · "+v.title+" · "+(photos[index].kind==="video_frame"?"кадр из видео":"фото "+(index+1)));
   }
   img.onerror=()=>{img.hidden=true;missing.hidden=false};
-  cover.addEventListener("pointerenter",()=>warmPhotos(photos,index));
-  cover.addEventListener("focusin",()=>warmPhotos(photos,index));
+
   open.append(img,missing);cover.append(open);
   if(photos.length){
     show(index);
     if(photos.length>1){
+      let direction=1,visible=false;
+      const warm=()=>{if(visible&&img.complete&&img.naturalWidth)warmPhotos(photos,index,"cover",[direction])};
+      const prime=()=>{visible=true;warm()};
+      img.onload=warm;
+      visibleCoverWarmers.set(cover,prime);
+      coverObserver.observe(cover);
+      function move(dir){
+        direction=dir;visible=true;
+        img.loading="eager";
+        img.fetchPriority="high";
+        show(index+dir);
+        warm();
+      }
+      bindGallerySwipe(open,move);
       for(const [dir,label,icon] of [[-1,"Предыдущее фото","‹"],[1,"Следующее фото","›"]]){
-        const arrow=btn(icon,()=>{show(index+dir);warmPhotos(photos,index)},"cover-arrow "+(dir<0?"prev":"next"));
+        const arrow=btn(icon,()=>move(dir),"cover-arrow "+(dir<0?"prev":"next"));
         arrow.setAttribute("aria-label",label);cover.append(arrow);
       }
-      cover.append(count);
     }
+    if(photos.length>1||photos[index].kind==="video_frame")cover.append(count);
   }else{img.hidden=true;open.setAttribute("aria-label","Открыть карточку · "+v.title)}
   if(s.villas.some(item=>item.id===v.id))cover.append(favoriteButton(v));
   if(v.facebook_map)return box("listing-media",cover,listingMapFigure(v,true));
@@ -408,15 +550,16 @@ function favorites(){
       card?flag(reviewLabels[reviewStage(card)]):null);
   })):empty("Здесь появятся виллы, которые ты отметишь сердечком.")];
 }
-function reviewStage(card,contact=s?.inquiries?.[card?.villa]){
+function reviewStage(card,contact=s?.inquiries?.[card?.villa],villa=villasById.get(card?.villa)){
   if(!card)return null;
+  if(!card.deferred&&!["rejected","excluded","thinking"].includes(card.review)&&agreedViewing(villa))return "agreed";
   if(card.review==="contacted")return card.deferred?"thinking":contact?.reply?"contacted":"verify";
   if(card.review==="yearly")return "thinking";
   return card.review==="verify"?"new":card.review;
 }
 function contactStatus(contact){
   if(contact?.delivery_state)return replyState[contact.delivery_state]||contact.delivery_state;
-  if(contact?.reply)return contact.needs_reply?"Нужно ответить":contact.needs_reply===0?"Вы ответили":"Агент ответил";
+  if(contact?.reply)return contact.needs_reply?"Нужно ответить":contact.last_direction==="out"?"Вы ответили":"Агент ответил";
   if(contact?.state==="sent")return "Отправлено агенту · ждём ответа";
   if(contact?.state==="failed")return "Запрос агенту не отправлен";
   return replyState[contact?.state]||"Запрос подготовлен";
@@ -430,16 +573,23 @@ function contactFailureDetail(contact){
 }
 function contactPreview(c){
   const contact=s.inquiries?.[c.villa];
-  const failure=contactFailureDetail(contact);
+  const failure=contact?.state==="queued"?contact.error:contactFailureDetail(contact);
   if(contact?.reply&&contact.last_body){
     const when=new Date(contact.last_stamp);
     const time=el("time",{datetime:contact.last_stamp},new Intl.DateTimeFormat("ru-RU",{
       timeZone:"Asia/Makassar",hour:"2-digit",minute:"2-digit",
       ...(contact.last_stamp.slice(0,10)===s.now.slice(0,10)?{}:{day:"numeric",month:"short"})
     }).format(when));
+    const dismiss=contact.needs_reply?btn("Нужно ответить",async e=>{
+      e.stopPropagation();
+      dismiss.disabled=true;
+      try{await action("dismiss-reply",{villa:c.villa,message:contact.last_message,revision:contact.last_revision})}
+      catch{dismiss.disabled=false}
+    },"dismiss-reply"):null;
+    if(dismiss)dismiss.title="Снять отметку с этого сообщения";
     return box("contact-preview chat-snippet",box("snippet-meta",
-      el("b",{},contact.last_direction==="out"?"Вы":"Агент"),contact.delivery_state?el("strong",{},contactStatus(contact)):contact.needs_reply?el("strong",{},"Нужно ответить"):null,time),
-      el("p",{class:"snippet-body"},contact.last_body));
+      el("b",{},contact.last_direction==="out"?"Вы":"Агент"),contact.delivery_state?el("strong",{},contactStatus(contact)):null,dismiss,time),
+      el("p",{class:"snippet-body"},messageText(contact.last_body)));
   }
   return box("contact-preview",el("strong",{},contactStatus(contact)),
     contact?.reply?el("p",{class:"agent-reply"},contact.reply):failure?muted(failure):null);
@@ -556,18 +706,22 @@ function tasks(){
   return [title("Задания"),box("assignment",editor,...sources())];
 }
 
+function shortlistCards(byId){
+  return (s.search_cards||[]).filter(c=>byId.has(c.villa)&&!byId.get(c.villa).duplicate_of);
+}
 function shortlist(){
-  const all=s.search_cards||[],byId=new Map(s.villas.map(v=>[v.id,v]));
+  const byId=villasById;
   const sortDate=c=>reviewFilter==="contacted"?(s.inquiries?.[c.villa]?.last_stamp||s.inquiries?.[c.villa]?.replied_at):reviewFilter==="verify"?s.inquiries?.[c.villa]?.stamp:c.published;
-  const needsReply=c=>reviewStage(c)==="contacted"&&Boolean(s.inquiries?.[c.villa]?.needs_reply);
-  const cards=all.filter(c=>byId.has(c.villa)&&!byId.get(c.villa).duplicate_of).sort((a,b)=>
+  const needsReply=c=>Boolean(s.inquiries?.[c.villa]?.needs_reply);
+  const cards=shortlistCards(byId).sort((a,b)=>
+    (reviewFilter==="agreed"?(byId.get(a.villa).agreed_start||"9999").localeCompare(byId.get(b.villa).agreed_start||"9999"):0)||
     (reviewFilter==="contacted"?Number(needsReply(b))-Number(needsReply(a)):0)||(sortDate(b)||"").localeCompare(sortDate(a)||""));
-  const filters=["new","verify","contacted","rejected","excluded","thinking"];
+  const filters=["new","verify","contacted","agreed","rejected","excluded","thinking"];
   const nav=box("row shortlist-filters",...filters.map(key=>{
     const label=reviewLabels[key]+" · "+cards.filter(c=>reviewStage(c)===key).length;
     const button=btn(label,()=>{reviewFilter=key;render()},reviewFilter===key?"on":"");
-    if(key==="contacted"){
-      const count=cards.filter(needsReply).length;
+    if(key==="contacted"||key==="agreed"){
+      const count=cards.filter(c=>reviewStage(c)===key&&needsReply(c)).length;
       if(count){
         const hint="Нужно ответить · "+count;
         button.append(el("span",{class:"reply-count","aria-hidden":"true",title:hint},count));
@@ -587,7 +741,7 @@ function shortlist(){
     const pictures=photoPair(v);if(pictures)pictures.classList.add("property-gallery");
     const actions=box("row");
     if(c.review==="rejected")actions.append(restoreButton(v));
-    if(canRequestAvailability(c.review)){
+    if(canRequestAvailability(c.review)&&reviewFilter!=="agreed"){
       actions.append(btn("Отклонить",()=>choose(v.id,"rejected"),"reject-action"));
       const contact=btn(inquiryLabel(c),()=>choose(v.id,"contact"),"availability-action");contact.disabled=s.paused;actions.append(contact);
       const think=thinkingButton(c);
@@ -596,7 +750,8 @@ function shortlist(){
     if(c.review==="contacted"&&(s.inquiries?.[c.villa]?.reply||c.deferred)){
       actions.append(btn("Отклонить",()=>choose(v.id,"rejected"),"reject-action"),thinkingButton(c));
     }
-    const tile=villaTile(v,pictures,leaseBadge(c),isRented(v)?flag(states.rented,"availability unavailable"):null,el("h3",{},btn(v.title,()=>openVilla(v),"villa-heading")),el("p",{},rate),
+    const visit=reviewFilter==="agreed"&&v.agreed_start?flag("Просмотр · "+day(v.agreed_start)+" Бали","green"):viewingBadge(v);
+    const tile=villaTile(v,pictures,leaseBadge(c),visit,isRented(v)?flag(states.rented,"availability unavailable"):null,el("h3",{},btn(v.title,()=>openVilla(v),"villa-heading")),el("p",{},rate),
         muted([v.area,c.shared?"Комната в общей вилле":v.beds?v.beds+" сп.":"",shortPublished(c.published)].filter(Boolean).join(" · ")),
         excludedReason(c),c.review==="contacted"?contactPreview(c):null,actions.childElementCount?actions:null);
     if(needsReply(c))tile.classList.add("needs-reply");
@@ -605,7 +760,7 @@ function shortlist(){
   if(!list.childElementCount){
     const progress=s.search_progress;
     const noReader=reviewFilter==="new"&&progress?.phase==="offline"&&!progress.checked;
-    list.append(empty(noReader?"Здесь появятся подходящие виллы по мере проверки объявлений.":"В этом разделе пока нет объявлений."));
+    list.append(empty(reviewFilter==="agreed"?"Пока нет согласованных просмотров.":noReader?"Здесь появятся подходящие виллы по мере проверки объявлений.":"В этом разделе пока нет объявлений."));
   }
   return [nav,list];
 }
@@ -634,7 +789,7 @@ function villas(){
     for(const button of decisions.querySelectorAll("button"))button.setAttribute("aria-pressed",String(catalogDecision===button.value));
     const badges=v=>{
       const review=reviewOf(v),status=availabilityOf(v);
-      return box("line",flag(v.source||"Подбор"),leaseBadge(cards.get(v.id)),flag(isRented(v)?states.rented:states[status],"availability "+status),
+      return box("line",flag(v.source||"Подбор"),leaseBadge(cards.get(v.id)),flag(isRented(v)?states.rented:states[status],"availability "+status),viewingBadge(v),
         review&&review!=="yearly"?flag(reviewLabels[review],"catalog-"+review):null);
     };
     const details=v=>{
@@ -666,7 +821,7 @@ function villas(){
 function conversations(){
   const im=form("Импорт переписки WhatsApp",[selector(),["thread","Номер контакта (можно взять из строки)"],["owner","Твоё имя в экспорте"],["text","Текст экспорта","textarea"],["offset","Часовой пояс экспорта","select","+08:00",[["+08:00","Бали · UTC+8"],["+03:00","Москва · UTC+3"],["+00:00","UTC"]]],["day_first","Дата в порядке день/месяц","checkbox",true]],d=>action("export-chat",d),"Прочитать");
   return [title("Вся переписка"),el("section",{id:"sync-result","aria-label":"Последняя проверка чатов"}),facebookImport(),screenshotImport(),el("details",{},el("summary",{},"Загрузить текст экспорта WhatsApp (.txt)"),im),
-    ...s.messages.map(m=>box("card",box("line",el("b",{},m.title||"Нужно определить виллу"),flag(m.channel+" · "+(m.direction==="in"?"входящее":m.direction==="out"?"исходящее":"направление уточняется"))),muted(day(m.stamp)+" · "+m.thread),el("p",{},m.body),!m.villa?form("Привязка",[selector()],d=>action("attach",{message:m.id,villa:d.villa}),"Привязать"):null)),
+    ...s.messages.map(m=>box("card",box("line",el("b",{},m.title||"Нужно определить виллу"),flag(m.channel+" · "+(m.direction==="in"?"входящее":m.direction==="out"?"исходящее":"направление уточняется"))),muted(day(m.stamp)+" · "+m.thread),el("p",{class:"message-text"},messageText(m.body)),!m.villa?form("Привязка",[selector()],d=>action("attach",{message:m.id,villa:d.villa}),"Привязать"):null)),
     s.messages.length?null:empty("Сохранённые сообщения появятся здесь.")];
 }
 let agendaWeek=0;
@@ -683,7 +838,8 @@ function visitCalendar(){
     const col=box("calendar-day",el("strong",{},["Пн","Вт","Ср","Чт","Пт","Сб","Вс"][i]+" "+Number(d.slice(-2))));
     for(const p of s.proposals.filter(p=>p.start.slice(0,10)===d&&!["declined","cancelled","revoked","reschedule","conflict"].includes(p.state))){
       const past=new Date(p.start)<now,agreed=p.state==="confirmed"||p.detail==="Ранее согласовано в переписке";
-      const event=btn(p.start.slice(11,16)+" · "+p.title,()=>document.getElementById("visit-"+p.id)?.scrollIntoView({block:"center"}),"calendar-event"+(agreed?"":" tentative")+(past?" past":""));
+      const event=btn(p.start.slice(11,16)+(p.arrival_end?"–"+p.arrival_end.slice(11,16):"")+" · "+p.title+(agreed?"":" · На согласовании"),()=>openVilla(villasById.get(p.villa),null,0,false,p),"calendar-event"+(agreed?"":" tentative")+(past?" past":""));
+      event.setAttribute("aria-haspopup","dialog");
       event.title=past?"Время прошло":agreed?"Подтверждено":"Ожидает подтверждения";col.append(event);
     }
     grid.append(col);
@@ -700,6 +856,119 @@ function slots(){
     form("Сколько ехать между двумя точками",[["origin","Откуда выезжаешь — название или ссылка на карту"],["dest","Куда едешь — название или ссылка на карту"],["minutes","Время в дороге, минут","number"]],d=>action("travel",d),"Сохранить время в пути"),
     form("Риелтор предложил время просмотра",[selector(),["channel","Где вы договорились","select","",[["","Выбери мессенджер"],["whatsapp","WhatsApp"],["messenger","Facebook Messenger"]]],["thread","Номер WhatsApp, имя в чате или ссылка на переписку"],["start","Когда предлагают приехать (время Бали)","datetime-local"],["pin","Где встречаетесь — адрес или ссылка на карту"]],d=>action("propose",{...d,start:d.start+"+08:00"}),"Добавить на согласование"))];
 }
+function sourceFresh(stamp,at=Date.now()){
+  const age=at-Date.parse(stamp);
+  return age>=0&&age<=3*60*60*1000;
+}
+function paintSourceTimes(){
+  for(const badge of document.querySelectorAll("[data-source-checked]")){
+    const fresh=sourceFresh(badge.dataset.sourceChecked);
+    badge.classList.toggle("green",fresh);
+    badge.classList.toggle("gold",!fresh);
+  }
+}
+let intakeSelectedDay="",intakeMetric="count";
+function intakeChart(){
+  const rows=s.source_intake;
+  if(!rows)return null;
+  const today=s.now.slice(0,10);
+  const shift=(day,offset)=>new Date(Date.parse(day+"T00:00:00Z")+offset*86400000).toISOString().slice(0,10);
+  const palette=["#276754","#b53c60","#4e70a2","#b97929","#8063a2","#3d868e","#9a5949","#707e3b"];
+  const counts=new Map(),totals=new Map(),names=new Map();
+  const metrics=[["count","Добавлено"],["seen","В выдаче"],["checked","Проверено"],["matched","Подошло"]];
+  const metricNames=new Map(metrics);
+  const dayCounts=day=>{
+    if(!counts.has(day))counts.set(day,new Map());
+    return counts.get(day);
+  };
+  let unknown=0,first=today;
+  for(const row of rows){
+    if(!row.day){unknown+=row.count;continue}
+    if(row.day<first)first=row.day;
+    dayCounts(row.day).set(row.source,{count:row.count});
+    totals.set(row.source,(totals.get(row.source)||0)+row.count);
+    names.set(row.source,row.title);
+  }
+  for(const row of s.source_screening||[]){
+    if(row.day<first)first=row.day;
+    const bySource=dayCounts(row.day);
+    const existing=bySource.get(row.source)||{count:0};
+    bySource.set(row.source,{...existing,seen:row.seen,checked:row.checked,matched:row.matched});
+    names.set(row.source,row.title);
+  }
+  const sources=[...names.keys()].sort((a,b)=>(totals.get(b)||0)-(totals.get(a)||0)||a.localeCompare(b));
+  const colors=new Map(sources.map((key,i)=>[key,palette[i%palette.length]]));
+  const section=el("section",{class:"card intake-chart","aria-labelledby":"intake-title"});
+  const caption=el("h4",{id:"intake-title"},"Пополнение базы");
+  const prev=btn("‹",()=>move(-7));
+  const next=btn("›",()=>move(7));
+  prev.setAttribute("aria-label","Предыдущие 7 дней");next.setAttribute("aria-label","Следующие 7 дней");
+  const period=el("strong",{}),weekTotal=el("strong",{class:"intake-total"});
+  const plot=el("div",{class:"intake-plot",role:"group","aria-label":"Добавлено карточек по дням"});
+  const details=el("div",{class:"intake-breakdown","aria-live":"polite"});
+  const week=el("div",{class:"intake-period"},prev,period,next);
+  const metric=el("select",{"aria-label":"Показатель на графике"},metrics.map(([value,label])=>el("option",{value},label)));
+  metric.value=intakeMetric;
+  metric.onchange=()=>{intakeMetric=metric.value;paint()};
+  section.append(box("intake-head",box("",caption,muted("По дням Бали")),week),
+    box("intake-summary",metric,weekTotal," за 7 дней"),plot,details);
+  if(unknown)section.append(muted("Карточки без даты добавления в журнале · "+unknown));
+  let selected=intakeSelectedDay||today;
+  let weekEnd=shift(today,-7*Math.floor(Math.max(0,Date.parse(today)-Date.parse(selected))/604800000));
+  function summarize(values,metric){
+    const measured=values.filter(value=>value!=null);
+    const sum=measured.reduce((total,value)=>total+value,0);
+    return {sum,label:metric==="count"?String(sum):!measured.length?"—":measured.length<values.length?"≥"+sum:String(sum)};
+  }
+  function choose(day){
+    selected=day;intakeSelectedDay=day;
+    for(const b of plot.children)b.setAttribute("aria-pressed",String(b.dataset.date===day));
+    const found=counts.get(day)||new Map();
+    const columns=metrics.slice(1).concat(metrics.slice(0,1));
+    const values=[...found.values()];
+    const body=[...found].sort((a,b)=>(b[1].seen??b[1].count)-(a[1].seen??a[1].count)||a[0].localeCompare(b[0])).map(([key,row])=>{
+      const dot=el("i",{"aria-hidden":"true"});
+      dot.style.backgroundColor=colors.get(key);
+      return [box("intake-source",dot,names.get(key)),...columns.map(([m])=>row[m]??"—")];
+    });
+    body.unshift(["Сумма по источникам",...columns.map(([m])=>summarize(values.map(row=>row[m]),m).label)]);
+    details.replaceChildren(el("h5",{},"По источникам · "+shortPublished(day)),
+      found.size?table(["Источник",...columns.map(([,label])=>label)],body):muted("За этот день данных нет."));
+    if(found.size)details.append(muted("В выдаче — видимые записи источника. Проверено — разбор завершён. Подошло — прошло фильтры, включая годовые варианты. Добавлено — впервые внесено в базу. Один объект может встретиться в разных источниках. «—» означает отсутствие данных, «≥» — неполный итог."));
+  }
+  function paint(){
+    const days=Array.from({length:7},(_,i)=>shift(weekEnd,i-6));
+    period.textContent=shortPublished(days[0])+" – "+shortPublished(weekEnd)+", "+weekEnd.slice(0,4);
+    prev.disabled=days[0]<=first;next.disabled=weekEnd>=today;
+    const dayValues=days.map(day=>[...(counts.get(day)?.values()||[])].map(row=>row[intakeMetric]));
+    const values=dayValues.map(values=>summarize(values,intakeMetric)),peak=Math.max(1,...values.map(v=>v.sum));
+    weekTotal.textContent=summarize(dayValues.flat(),intakeMetric).label;
+    plot.setAttribute("aria-label",metricNames.get(intakeMetric)+" по дням");
+    plot.replaceChildren(...days.map((day,i)=>{
+      const bar=box("intake-bar");
+      for(const key of sources){
+        const n=counts.get(day)?.get(key)?.[intakeMetric];
+        if(!n)continue;
+        const segment=el("span",{title:names.get(key)+" · "+n});
+        segment.style.flexGrow=n;segment.style.backgroundColor=colors.get(key);
+        bar.append(segment);
+      }
+      bar.style.height=(100*values[i].sum/peak)+"%";
+      const b=btn("",()=>choose(day),"intake-day");
+      b.dataset.date=day;b.setAttribute("aria-label",shortPublished(day)+", "+metricNames.get(intakeMetric)+": "+values[i].label);
+      b.append(el("strong",{},values[i].label),box("intake-track",bar),el("span",{},shortPublished(day)));
+      return b;
+    }));
+    choose(selected);
+  }
+  function move(offset){
+    weekEnd=shift(weekEnd,offset);
+    selected=shift(selected,offset);
+    paint();
+  }
+  paint();
+  return section;
+}
 function sources(){
   const f=form("Добавить источник",[["url","Ссылка"]],async d=>{
     await action("sources",d);
@@ -707,15 +976,21 @@ function sources(){
     notice(mode==="work"?"Источник добавлен в очередь проверки":"Источник сохранён в учебной базе");
   },"Добавить источник");
   f.elements.url.required=true;f.elements.url.placeholder="Ссылка на объявление, сайт или Telegram-канал";
-  return [el("h3",{class:"assignment-sources-title"},"Источники"),f,...s.sources.map(src=>{
+  return [el("h3",{class:"assignment-sources-title"},"Источники"),intakeChart(),f,...s.sources.map(src=>{
     const fb=/^https:\/\/(?:www\.|m\.)?facebook\.com\//i.test(src.url);
     const matches=(s.source_links||[]).filter(r=>r.source_url===src.url).map(r=>s.villas.find(v=>v.id===r.villa)).filter(Boolean);
     const channel=/^https:\/\/t\.me\/([^/?#]+)\/?$/i.exec(src.url);
     const telegram=channel&&channel[1].toLowerCase()!=="hithouseapp";
+    const waiting=telegram&&src.error==="Ожидает проверки в Telegram Web";
     const sourceTitle=telegram&&(!src.title||src.title==="t.me")?"@"+channel[1]:src.title||src.url;
-    const status=src.error||(telegram&&src.requested&&mode==="work"?(s.search_progress?.paused||s.search_progress?.finished?"Проверим при следующем поиске":"В очереди текущего поиска"):null)||(!src.last?(mode==="demo"?"Учебный источник":fb?"Ожидает проверки в браузере":"В очереди на проверку"):"Проверен · "+day(src.last)+" по Бали");
+    const queued=telegram&&src.requested&&mode==="work"?(s.search_progress?.paused||s.search_progress?.finished?"Проверим при следующем поиске":"В очереди текущего поиска"):"";
+    const checked=Boolean(src.last);
+    const partial=Boolean(src.group_issue&&src.group_issue===src.error&&src.attempt_scanned>0);
+    const status=(partial?"Проверен частично · "+day(src.group_attempt)+" по Бали":"")||(!waiting&&src.error)||(checked?"Проверен · "+day(src.last)+" по Бали":src.error||queued||(mode==="demo"?"Учебный источник":fb?"Ожидает проверки в браузере":"В очереди на проверку"));
+    const badge=flag(status,partial?"gold":src.error&&!waiting?"red":checked&&sourceFresh(src.last)?"green":"gold");
+    if(checked&&(!src.error||waiting))badge.dataset.sourceChecked=src.last;
     return box("card source-card",link(src.url,sourceTitle),
-      flag(status,src.error?"red":src.last&&!src.requested?"green":"gold"),telegram&&src.scanned!=null&&!src.error?muted("Публикаций за период · "+src.scanned+" · новых карточек · "+src.added):null,matches.length?el("details",{},el("summary",{},"Найденные виллы · "+matches.length),
+      badge,partial?muted(src.error):null,checked&&waiting?muted("Текущая проверка в Telegram Web"):checked&&queued?muted(queued):null,src.group_observed!=null?muted("Разобрано публикаций · "+src.group_checked+" из "+src.group_observed+" · новых карточек · "+src.group_added):src.group_issue&&src.attempt_observed?muted("Предыдущая попытка · "+src.attempt_scanned+" из "+src.attempt_observed+" · новых карточек · "+src.attempt_added):src.scanned!=null?muted("Проверено публикаций · "+src.scanned+" · новых карточек · "+src.added):null,matches.length?el("details",{},el("summary",{},"Найденные виллы · "+matches.length),
         matches.map(v=>box("row",btn(v.title,()=>openVilla(v),"villa-heading")))):null);
   })];
 }
@@ -735,16 +1010,22 @@ function updateRunStatus(p){
   const busy=startRequest||Boolean(p?.run&&!p.paused&&!finished&&mode==="work");
   $("#start-run").setAttribute("aria-busy",String(busy));
   $("#start-run").disabled=startRequest||(!p?.paused&&!finished);
-  const pending=s.drafts?.some(d=>["armed","queued","login_wait","inflight"].includes(d.state));
+  const pending=s.send_pending??s.drafts?.some(d=>["armed","queued","login_wait","inflight"].includes(d.state));
   $("#stop-run").disabled=!!p?.paused||(finished&&!pending);
   const stopLabel=finished&&pending?"Остановить отправку":"Остановить";
   $("#stop-run").setAttribute("aria-label",stopLabel);
   $("#stop-run").title=stopLabel;
 }
-function updateOfferBadge(count){
-  const badge=$("#tabs .nav-count");
+function updateNavBadge(section,count,label){
+  const button=$('#tabs button[aria-label="'+section+'"]');
+  const badge=button.querySelector(".nav-count");
   badge.hidden=!count;
   badge.textContent=count||"";
+  if(count)button.setAttribute("aria-description",label+" · "+count);
+  else button.removeAttribute("aria-description");
+}
+function updateOfferBadge(count){
+  updateNavBadge("Предложения",count,"Варианты для просмотра");
   document.title=(count?"("+count+") ":"")+"Bali Villa Scout";
 }
 function renderNavigation(){
@@ -763,7 +1044,7 @@ function renderNavigation(){
       const button=btn(icon,()=>go(name),"nav-item");
       button.setAttribute("aria-label",name);
       button.append(tip);
-      if(name==="Предложения")button.append(el("span",{class:"nav-count","aria-hidden":"true"}));
+      if(name==="Предложения"||name==="Подбор")button.append(el("span",{class:"nav-count","aria-hidden":"true",hidden:""}));
       nav.append(button);
     }
   }
@@ -772,9 +1053,13 @@ function renderNavigation(){
     button.classList.toggle("on",active);
     if(active)button.setAttribute("aria-current","page");else button.removeAttribute("aria-current");
   }
-  updateOfferBadge(pendingOffers().length);
+  updateOfferBadge(visibleOffers().length);
+  const cards=shortlistCards(new Map(s.villas.map(v=>[v.id,v])));
+  updateNavBadge("Подбор",cards.filter(c=>reviewStage(c)==="new").length,"Новые варианты");
 }
 function render(){
+  coverObserver.disconnect();
+  paintSchedule();
   drawSearchProgress(s.search_progress);
   updateRunStatus(s.search_progress);
 
@@ -785,7 +1070,9 @@ function render(){
 }
 load().catch(e=>notice(e.message));
 setInterval(async()=>{
-  if(["Подбор","Обзор","Предложения","Вся база","Просмотры"].includes(tab)&&!document.querySelector("#view details[open],dialog[open]")&&!document.activeElement.matches("input,select,textarea")){load().catch(e=>notice(e.message));return}
+  if(document.hidden)return;
+  if(tab==="Задания")paintSourceTimes();
+  if(["Подбор","Обзор","Предложения","Вся база","Вся переписка","Просмотры"].includes(tab)&&!document.querySelector("#view details[open],dialog[open]")&&!document.activeElement.matches("input,select,textarea")){load({unchanged:true}).catch(e=>notice(e.message));return}
   if(mode==="work")try{
     const data=await req("/api/offers?mode=work");
     if(mode!=="work")return;

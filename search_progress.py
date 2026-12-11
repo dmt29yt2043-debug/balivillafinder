@@ -48,6 +48,7 @@ def begin(db, run):
     put(db,"term_search_run",run if dual else "")
     put(db,"hit_scanned","0")
     put(db,"original_opens","0")
+    put(db,"original_post_ids","[]")
     db.execute("UPDATE sources SET requested=0 WHERE title LIKE 'Marketplace · %'")
     for area in criteria(db,for_run=True)["areas"]:
         title="Marketplace · "+area
@@ -61,6 +62,16 @@ def begin(db, run):
     for (url,) in db.execute("SELECT url FROM sources").fetchall():
         if ordinary_channel(url):db.execute("UPDATE sources SET requested=1,error='' WHERE url=?",(url,))
     if dual:
+        from group_feeds import fb_sources
+        for src in fb_sources(db):
+            db.execute("UPDATE sources SET requested=1,error='' WHERE url=?",(src["url"],))
+        # Keep unresolved observed posts across runs within the publication window.
+        floor=criteria(db,for_run=True)["published_from"]
+        db.execute("""INSERT OR IGNORE INTO group_feed_posts(run,source_url,post_id,payload)
+                      SELECT ?,source_url,post_id,payload FROM group_feed_posts
+                      WHERE run<>? AND done=0 AND json_extract(payload,'$.pending')=1
+                      AND json_extract(payload,'$.date')>=?""",(run,run,floor))
+        db.execute("DELETE FROM group_feed_posts WHERE run<>?",(run,))
         db.execute("""INSERT INTO sources(url,title,mode,description,requested) VALUES(?,?,'review',?,1)
             ON CONFLICT(url) DO UPDATE SET requested=1,error='',description=excluded.description""",
             (HIT_URL,HIT_NAME,HIT_DESCRIPTION))
@@ -114,6 +125,9 @@ def check_end(db):
     checked=len(json.loads(setting(db,"progress_items","{}")))
     confirms_each_source=bool(setting(db,"term_search_run") and setting(db,"term_search_run")==setting(db,"progress_run"))
     market_done=(checked>=LIMIT and not confirms_each_source) or bool(market and market.issubset(sources))
+    if setting(db,"progress_hit"):
+        from group_feeds import fb_sources
+        if any(src["url"] not in sources for src in fb_sources(db)):return
     if market_done and channels_finished(db,sources) and (not setting(db,"progress_hit") or HIT_URL in sources):
         end(db,"source_error" if any(sources.values()) else "complete")
 
@@ -128,9 +142,13 @@ def record(db, url, result):
     if len(items)>=LIMIT:check_end(db)
 
 
+def screening_result(review):
+    return review if review in ("verify","yearly","excluded") else "match"
+
+
 def saved(db, url, villa):
     row=db.execute("SELECT review FROM search_cards WHERE villa=?",(villa,)).fetchone()
-    if row:record(db,url,row[0] if row[0] in ("verify","yearly","excluded") else "match")
+    if row:record(db,url,screening_result(row[0]))
 
 
 def snapshot(db, mode, clock=None):

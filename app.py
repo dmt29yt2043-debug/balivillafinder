@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import csv
+import gzip
 import hmac
 import io
 import json
@@ -19,7 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from core import *
 from demo import seed
-from gallery import PHOTO_LIMIT, image_type, photo_index
+from gallery import PHOTO_LIMIT, photo_preview, image_type, photo_index, video_cover
 from listing_maps import save_capture
 from screenshots import recognize, save_review
 from delivery import enabled, lease, report
@@ -30,8 +31,12 @@ import market
 import search_profile
 import mobile_access
 import search_progress
+import source_intake
 import search_dispatch
+import update_schedule
 import outreach
+import preview_sync
+from service_limits import restriction
 from map_links import expand_pin
 from run_control import batch_items, set_running
 from inputs import SheetSync, scan_sources, whatsapp_export, due_sources, facebook_source, save_source, store_results
@@ -66,6 +71,7 @@ PORT=8766
 
 class App:
     def __init__(self,root):
+        self.outbox_ready=threading.Event()
         self.root=Path(root);self.root.mkdir(parents=True,exist_ok=True,mode=0o700)
         self.token_path=self.root/"bridge.key"
         if not self.token_path.exists():
@@ -73,6 +79,10 @@ class App:
         self.bridge=self.token_path.read_text().strip()
         for mode in ("work","demo"):
             with self.db(mode) as db:
+                if setting(db,"initialized") and not setting(db,"personal_viewings_reconciled"):
+                    from chat_viewings import reconcile_chat_viewings
+                    reconcile_chat_viewings(db)
+                    put(db,"personal_viewings_reconciled","1")
                 if mode=="work" and not setting(db,"run_controls_initialized"):
                     set_running(db, False)
                     put(db,"run_controls_initialized","1")
@@ -112,22 +122,23 @@ class App:
     def google(self,cfg=None):
         return Google(self.root,cfg or read_config(self.root)) if (self.root/"google-token.json").exists() else None
 
-    def state(self,mode):
+    def state(self,mode,shortlist=False):
         with self.db(mode) as db:
             inbox.expire(db)
             def rows(sql):return [dict(x) for x in db.execute(sql)]
             cfg=read_config(self.root)
             villas=rows("""SELECT v.*, EXISTS(SELECT 1 FROM favorites f WHERE f.villa=v.id) AS favorite,
-                (SELECT extras_idr FROM monthly_fees f WHERE f.villa=v.id) AS monthly_extras_idr,
-                CASE WHEN offer_review='pending' THEN
-                (SELECT body FROM messages WHERE villa=v.id AND direction='in' AND body NOT LIKE '[%]'
-                 ORDER BY stamp DESC,rowid DESC LIMIT 1) END AS offer_message
-                FROM villas v ORDER BY sheetrow IS NULL DESC,sheetrow,id""")
+                EXISTS(SELECT 1 FROM manual_viewing_agreements a WHERE a.villa=v.id) AS manual_viewing,
+                (SELECT extras_idr FROM monthly_fees f WHERE f.villa=v.id) AS monthly_extras_idr
+                ,a.start AS agreed_start FROM villas v LEFT JOIN agreed_viewing_times a ON a.villa=v.id
+                ORDER BY sheetrow IS NULL DESC,sheetrow,id""")
             maps={r["villa"]:dict(url=f"/listing-maps/{mode}/{r['villa']}",source=r["source"])
                   for r in db.execute("SELECT villa,source FROM listing_maps")}
             photos=photo_index(db,mode)
-            from photo_matches import duplicate_cards
-            duplicates=duplicate_cards(db)
+            from photo_matches import duplicate_cards, matching_descriptions
+            duplicates,possible=duplicate_cards(db)
+            descriptions=matching_descriptions(villas)
+            opened={row[0] for row in db.execute("SELECT villa FROM opened_listings")}
             current_urls=set(json.loads(setting(db,"progress_items","{}")))
             hit_links={}
             new_hit=set()
@@ -135,6 +146,7 @@ class App:
                 hit_links.setdefault(row["villa"],[]).append(dict(listing=row["listing"],original=row["original"]))
                 if row["created_card"] and row["first_run"]==setting(db,"progress_run"):new_hit.add(row["villa"])
             questions=inbox.viewing_questions(db)
+            viewable=inbox.viewable_offers(db)
             aliases={}
             for url,vid in db.execute("SELECT url,villa FROM listing_aliases"):
                 aliases.setdefault(vid,[]).append(url)
@@ -142,30 +154,66 @@ class App:
                 v["photos"]=photos.get(v["id"],[])
                 v["original_aliases"]=aliases.get(v["id"],[])
                 v["duplicate_of"]=duplicates.get(v["id"])
+                v["photo_matches"]=possible.get(v["id"],{})
+                v["description_matches"]=descriptions.get(v["id"],[])
+                v["opened"]=v["id"] in opened
                 v["facebook_map"]=maps.get(v["id"])
                 v["current_search"]=v["url"] in current_urls or v["id"] in new_hit
                 v["hithouse"]=hit_links.get(v["id"],[])
                 v["viewing_question"]=questions.get(v["id"],"")
+                v["viewable"]=v["id"] in viewable
+                v["offer_deferred"]=bool(viewable.get(v["id"],{}).get("deferred"))
+            cards=rows("SELECT c.*,EXISTS(SELECT 1 FROM deferred_conversations d WHERE d.villa=c.villa) AS deferred FROM search_cards c")
+            inquiries=inbox.inquiry_statuses(db)
+            if shortlist:
+                fields=("id","title","area","beds","price","available","next_step","visit","manual_viewing","agreed_start","closed","favorite","opened",
+                        "url","pin","current_search","facebook_map","monthly_extras_idr","source","offer_review",
+                        "viewing_question","viewable","offer_deferred","duplicate_of","photo_matches","description_matches","original_aliases")
+                listed={c["villa"] for c in cards}
+                brief=[]
+                for v in villas:
+                    item={key:v[key] for key in fields if v[key] not in (None,"",[],{})}
+                    item["photos"]=[{k:p[k] for k in ("url","kind") if k in p} for p in v["photos"]] if v["id"] in listed else []
+                    item["hithouse"]=[{"original":h["original"]} for h in v["hithouse"] if h["original"]]
+                    brief.append(item)
+                return dict(compact=True,mode=mode,now=now(),villas=brief,search_cards=cards,inquiries=inquiries,
+                    search_progress=search_progress.snapshot(db,mode),refresh=refresh.summary(db),
+                    update_schedule=update_schedule.read(db),run_id=setting(db,"run_id"),paused=setting(db,"paused")=="1",
+                    contact_transport=setting(db,"contact_transport"),search_criteria=search_profile.criteria(db),
+                    send_pending=bool(db.execute("SELECT 1 FROM drafts WHERE state IN ('armed','queued','login_wait','inflight') LIMIT 1").fetchone()))
+            previews=inbox.offer_previews(db)
+            for v in villas:
+                if v["id"] in previews:
+                    v["offer_preview"]=previews[v["id"]]
+                    v["offer_message"]=previews[v["id"]]["body"]  # Also refresh previously opened clients.
             return dict(mode=mode,now=now(),search_tasks=search_tasks(),search_criteria=search_profile.criteria(db),
                 search_options=dict(areas=search_profile.AREAS,housing=search_profile.HOUSING,bedrooms=search_profile.BEDROOMS),
                 paused=setting(db,"paused")=="1",delivery=mode=="work" and enabled(db),deadline=setting(db,"deadline","2026-12-15"),
-                contact_transport=setting(db,"contact_transport"),search_progress=search_progress.snapshot(db,mode),run_id=setting(db,"run_id"),search_cards=rows("SELECT c.*,EXISTS(SELECT 1 FROM deferred_conversations d WHERE d.villa=c.villa) AS deferred FROM search_cards c"),inquiries=inbox.inquiry_statuses(db),run_count=len(json.loads(setting(db,"run_urls","[]"))),
-                villas=villas,refresh=refresh.summary(db),offer_watch=setting(db,"offer_watch")=="1",
+                contact_transport=setting(db,"contact_transport"),search_progress=search_progress.snapshot(db,mode),run_id=setting(db,"run_id"),search_cards=cards,inquiries=inquiries,run_count=len(json.loads(setting(db,"run_urls","[]"))),
+                villas=villas,refresh=refresh.summary(db),update_schedule=update_schedule.read(db),offer_watch=setting(db,"offer_watch")=="1",
                 rejections=rows("SELECT * FROM rejections ORDER BY stamp DESC,rowid DESC"),
                 source_reader_ready=bool(db.execute("SELECT 1 FROM settings WHERE k='source_reader_seen' AND julianday(v)>=julianday('now','-5 minutes')").fetchone()),
-                proposals=rows("""SELECT p.*,v.title,v.price,v.url,c.channel,c.thread,
+                proposals=rows("""SELECT p.*,v.title,v.price,v.url,c.channel,c.thread,w.end AS arrival_end,
                     coalesce(nullif(c.name,''),v.agent) AS agent,coalesce(nullif(c.phone,''),v.phone) AS phone
-                    FROM proposals p JOIN villas v ON v.id=p.villa LEFT JOIN visit_contacts c ON c.proposal=p.id ORDER BY start"""),
+                    FROM proposals p JOIN villas v ON v.id=p.villa LEFT JOIN visit_contacts c ON c.proposal=p.id
+                    LEFT JOIN visit_arrival_windows w ON w.proposal=p.id ORDER BY start"""),
                 drafts=rows("SELECT d.*,r.error,coalesce(v.title,d.thread) AS title FROM drafts d LEFT JOIN villas v ON v.id=d.villa LEFT JOIN manual_replies r ON r.id=d.id ORDER BY stamp DESC,d.rowid DESC LIMIT 300"),
                 messages=inbox.displayed_messages(db,rows("SELECT m.*,v.title FROM messages m LEFT JOIN villas v ON v.id=m.villa ORDER BY stamp DESC LIMIT 500")),
-                windows=rows("SELECT * FROM windows ORDER BY start"),sources=rows("""SELECT s.*,cc.scanned,cc.added,
-                    (SELECT count(*) FROM source_villas sv WHERE sv.source_url=s.url) AS found FROM sources s LEFT JOIN channel_checks cc ON cc.source_url=s.url ORDER BY s.rowid DESC"""),
-                source_links=rows("SELECT * FROM source_villas"),
+                windows=rows("SELECT * FROM windows ORDER BY start"),sources=rows("""SELECT s.*,cc.scanned,cc.added,g.observed AS group_observed,g.checked AS group_checked,g.added AS group_added,a.stamp AS group_attempt,a.reason AS group_issue,a.scanned AS attempt_scanned,a.observed AS attempt_observed,a.added AS attempt_added,
+                    (SELECT count(*) FROM source_villas sv WHERE sv.source_url=s.url) AS found FROM sources s LEFT JOIN group_feed_attempts a ON a.source_url=s.url LEFT JOIN channel_checks cc ON cc.source_url=s.url
+                    LEFT JOIN (SELECT source_url,count(*) AS observed,sum(done) AS checked,sum(added) AS added FROM group_feed_posts
+                               WHERE run=(SELECT v FROM settings WHERE k='run_id') GROUP BY source_url) g ON g.source_url=s.url ORDER BY s.rowid DESC"""),
+                source_links=rows("SELECT * FROM source_villas"),source_intake=source_intake.history(db),
+                source_screening=source_intake.screening_history(db),
                 activity=rows("SELECT * FROM activity ORDER BY n DESC LIMIT 80"),health=rows("SELECT * FROM settings WHERE k LIKE 'health:%' OR k='sheet_read'"),
                 config=dict(sheet=cfg.get("sheet_id",""),google=bool(self.google(cfg)),client=(self.root/"google-client.json").exists(),calendar=cfg.get("calendar_id",""),telegram=bool(cfg.get("telegram_token") and cfg.get("telegram_chat")),routes=bool(cfg.get("routes_key")),native=bool(cfg.get("native_whatsapp")),rotate=setting(db,"wa_rotate")=="1",sync=bool(cfg.get("sheet_sync")),chat=cfg.get("telegram_chat",""),journal=cfg.get("journal_sheet_id",""),busy=cfg.get("busy_calendars",["primary"])),
                 paths=dict(root=str(self.root),extension=str(BASE/"browser"),native=str(BASE/"mac")))
 
     def action(self,mode,action,data):
+        if action=="group-import":
+            if mode!="work":raise ValueError("Нужна рабочая база")
+            from group_feeds import stage
+            return stage(self,data["run"],data)
         if action=="market-import":
             if mode!="work":raise ValueError("Нужна рабочая база")
             from direct_search import execute
@@ -177,27 +225,49 @@ class App:
             from hit_gallery import cache_after_import
             cache_after_import(self,data["run"])
             return result
-        if action=="suggest-reply":
+        if action in ("suggest-reply","compose-reply"):
             import reply_suggestions
             with self.db(mode) as db:
                 vid=data["villa"]
                 detail=inbox.detail(db,vid,mode=="demo")
-                turns=reply_suggestions.conversation(detail["messages"],detail["replies"],vid,data["channel"],data["thread"])
-                if not turns:return {}
-                row=db.execute("SELECT title,area,price,pin,author_description,note FROM villas WHERE id=?",(vid,)).fetchone()
+                if action=="compose-reply":
+                    notes=data.get("notes")
+                    if not isinstance(notes,str) or not 0<len(notes.strip())<=4000:
+                        raise ValueError("Напиши свои мысли, до 4000 символов.")
+                    if not any(r["channel"]==data["channel"] and r["thread"]==data["thread"] for r in detail["routes"]):
+                        raise ValueError("Выбери переписку этой виллы.")
+                    turns=reply_suggestions.confirmed_turns(detail,vid,data["channel"],data["thread"])
+                else:
+                    turns=reply_suggestions.conversation(detail["messages"],detail["replies"],vid,data["channel"],data["thread"])
+                    if not turns:return {}
+                row=db.execute("SELECT url,source,title,area,price,pin,author_description,note FROM villas WHERE id=?",(vid,)).fetchone()
                 profile=search_profile.criteria(db)
+                russian=data["channel"]=="telegram" and bool(search_profile.russian_telegram_post(row))
+            if action=="compose-reply":
+                context=json.dumps(dict(reply_language="Russian" if russian else "English",listing=row["title"],conversation=[
+                    dict(speaker="renter" if m["direction"]=="out" else "agent",text=m["body"][:2400])
+                    for m in turns[-32:]],renter_notes=notes.strip()),ensure_ascii=False)
+                return dict(body=reply_suggestions.write_from_notes(context))
             latest=turns[-1]
-            answer=reply_suggestions.local_reply(turns,profile["move_in_by"],bool(row["pin"]))
+            answer=reply_suggestions.local_reply(turns,profile["move_in_by"],bool(row["pin"]),russian=russian)
             model=read_config(self.root).get("local_model")
             if model:
-                context=json.dumps(dict(listing=dict(row),search=profile,conversation=[
+                context=json.dumps(dict(reply_language="Russian" if russian else "conversation language",listing=dict(row),search=profile,conversation=[
                     dict(speaker=m["direction"],text=m["body"]) for m in turns]),ensure_ascii=False)
-                try:answer=reply_suggestions.model_reply(model,context) or answer
+                try:
+                    generated=reply_suggestions.model_reply(model,context)
+                    if generated and (not russian or re.search(r"[А-Яа-яЁё]",generated)):answer=generated
                 except (OSError,ValueError,KeyError,RuntimeError,RemoteError):pass
             return dict(id=latest["id"],revision=latest["revision"],body=answer)
         if action=="resolve-pin":return expand_pin(data.get("url"))
-        if action=="refresh-chats":return refresh.begin(self,mode,user_requested=True)
+        if action=="refresh-chats":return refresh.begin(self,mode,user_requested=True,scheduled=data.get("scheduled") is True)
+        archive_checked=refresh.sync_open_conversation(self,data["villa"]) if mode=="work" and action=="villa-detail" else ""
         with self.db(mode) as db:
+            if action=="update-schedule":
+                db.execute("BEGIN IMMEDIATE")
+                update_schedule.configure(db,data.get("kind"),data.get("minutes"))
+                if data["kind"]=="chats":put(db,"offer_watch","0")
+                return update_schedule.read(db)
             if action=="open-wa-draft" and setting(db,"contact_transport")=="browser":raise ValueError("Отправка подключена во встроенном браузере")
             if action=="search-criteria":
                 db.execute("BEGIN IMMEDIATE")
@@ -215,9 +285,22 @@ class App:
                 if data.get("run") and (data["run"]!=setting(db,"run_id") or setting(db,"paused")=="1" or search_progress.terminal(db)):
                     raise ValueError("Прогон завершён или остановлен")
                 return {"villa":save_capture(db,data["original"],data["map_image"])}
+            if action=="video-cover":
+                db.execute("BEGIN IMMEDIATE")
+                url=clean_url(data["original"])
+                row=db.execute("SELECT id FROM villas WHERE url=? AND url!=''",(url,)).fetchone()
+                if not row:raise ValueError("Оригинал не привязан к карточке")
+                if db.execute("SELECT 1 FROM villa_photos WHERE villa=?",row).fetchone():return {"added":False}
+                save_photos(db,row[0],[video_cover(data["video_frame"],url)])
+                return {"added":True}
             if action in ("start-run", "stop-run", "pause"):
                 db.execute("BEGIN IMMEDIATE")
                 running = action=="start-run" or (action=="pause" and setting(db,"paused")=="1")
+                if running and not update_schedule.claim(db,"search",data.get("scheduled") is True):return {}
+                if running and data.get("scheduled") is True and db.execute("""SELECT 1 FROM drafts
+                        JOIN manual_replies USING(id) WHERE state IN ('armed','queued','inflight','login_wait')
+                        AND expires>? LIMIT 1""",(now(),)).fetchone():
+                    return {}
                 current=setting(db,"progress_run")
                 if running and "previous" in data and data["previous"]!=current:
                     return {"running":setting(db,"paused")=="0"}
@@ -229,6 +312,8 @@ class App:
                     put(db,"dispatch_at",now())
                     threading.Thread(target=search_dispatch.dispatch,args=(self,run,chat),daemon=True).start()
                 if not running and mode=="work":
+                    for kind in update_schedule.KINDS:update_schedule.configure(db,kind,0)
+                    put(db,"offer_watch","0")
                     sender.stop_pending()
                 return {"running":running}
             if action=="search-review":
@@ -279,12 +364,14 @@ class App:
                 if v["closed"]:raise ValueError("Измени статус виллы перед отправкой запроса")
                 db.execute("DELETE FROM deferred_conversations WHERE villa=?",(vid,))
                 routes=inbox.contacts(db,vid,mode=="demo")
-                if not routes:raise ValueError("Найдите контакт в оригинале объявления")
-                route=min(routes,key=lambda r:0 if r["channel"]=="whatsapp" else 1 if inbox.THREAD_URL.fullmatch(r["thread"]) else 2 if r["channel"]=="telegram" else 3)
+                post=search_profile.russian_telegram_post(v)
+                if post and mode=="work" and not setting(db,"search_chat"):raise ValueError("Для связи с автором нужен подключённый Telegram Web")
+                if not routes and not post:raise ValueError("Найдите контакт в оригинале объявления")
+                route=dict(channel="telegram",thread=post) if post else min(routes,key=lambda r:0 if r["channel"]=="whatsapp" else 1 if inbox.THREAD_URL.fullmatch(r["thread"]) else 2 if r["channel"]=="telegram" else 3)
                 deadline=date.fromisoformat(search_profile.criteria(db)["move_in_by"])
                 body=search_profile.first_message(v,card["shared"],card["monthly_idr"],card["lease_term"],deadline)
                 key=inbox.queue_reply(db,vid,route["channel"],route["thread"],body,
-                    uid("availability",vid,setting(db,"run_id")),mode=="demo")
+                    uid("availability",vid,setting(db,"run_id")),mode=="demo",resolve_author=bool(post))
                 db.execute("UPDATE search_cards SET review='contacted',return_to_excluded=? WHERE villa=?",
                     (int(return_to_excluded),vid))
                 if mode=="work" and setting(db,"search_chat"):
@@ -299,30 +386,72 @@ class App:
                 if not villa or villa["closed"] or villa["available"]!="available":raise ValueError("Сначала подтвердите доступность виллы")
                 reply=db.execute("SELECT channel,thread FROM messages WHERE villa=? AND direction='in' ORDER BY stamp DESC,rowid DESC LIMIT 1",(vid,)).fetchone()
                 if not reply:raise ValueError("Откройте переписку и привяжите ответ агента")
-                key=inbox.queue_reply(db,vid,reply["channel"],reply["thread"],"Thanks! When could we come and see the property? Please send a time that works for you and the meeting point.",uid("viewing-request",vid),mode=="demo")
+                phrase="Thanks! When could we come and see the property? Please send a time that works for you and the meeting point."
+                if reply["channel"]=="telegram" and search_profile.russian_telegram_post(villa):
+                    phrase="Спасибо! Когда можно приехать на просмотр? Подскажите, пожалуйста, удобное время и место встречи."
+                key=inbox.queue_reply(db,vid,reply["channel"],reply["thread"],phrase,uid("viewing-request",vid),mode=="demo")
                 if mode=="work" and setting(db,"contact_transport")=="browser":return outreach.enqueue(self,db,key,inquiry=False)
                 if mode=="work" and reply["channel"]=="whatsapp":
                     threading.Thread(target=sender.dispatch,args=(self,key),daemon=True).start()
                 return {"id":key}
             if action=="villa-status":
-                inbox.set_status(db,data["villa"],data["status"]);return {}
-            if action=="villa-detail":return inbox.detail(db,data["villa"],mode=="demo")
+                inbox.set_status(db,data["villa"],data["status"]);return inbox.villa_status(db,data["villa"])
+            if action=="dismiss-reply":
+                inbox.dismiss_reply(db,data["villa"],data["message"],data["revision"]);return {}
+            if action=="villa-detail":
+                inbox.expire(db)
+                result=inbox.detail(db,data["villa"],mode=="demo")
+                if data.get("listing") is True:
+                    vid=data["villa"]
+                    result["listing"]=dict(db.execute("SELECT author_description,note,personal_note FROM villas WHERE id=?",(vid,)).fetchone())
+                    result["listing"]["hithouse"]=[dict(r) for r in db.execute("SELECT listing,original FROM hithouse_posts WHERE villa=? ORDER BY posted DESC",(vid,))]
+                    result["listing"]["photo_sources"]=[r[0] for r in db.execute("SELECT source FROM villa_photos WHERE villa=? ORDER BY slot",(vid,))]
+                    result["listing"]["rejections"]=[dict(r) for r in db.execute("SELECT kind,comment FROM rejections WHERE villa=? ORDER BY stamp DESC,rowid DESC",(vid,))]
+                    result["listing"]["sources"]=[dict(r) for r in db.execute("SELECT s.url,s.description FROM sources s JOIN source_villas sv ON sv.source_url=s.url WHERE sv.villa=?",(vid,))]
+                result["archive_checked"]=archive_checked
+                result["web_checked"]=db.execute("""SELECT max(c.stamp) FROM threads t JOIN browser_inbox_checked c
+                    USING(channel,thread) WHERE t.channel='whatsapp' AND t.villa=?""",(data["villa"],)).fetchone()[0]
+                if data.get("opened") is True:
+                    db.execute("INSERT OR IGNORE INTO opened_listings SELECT id FROM villas WHERE id=?",(data["villa"],))
+                return result
             if action=="villa-note":return inbox.save_personal_note(db,data["villa"],data["text"],data["previous"])
             if action=="review-offer":return inbox.review_offer(db,data["villa"],data["choice"])
             if action=="sources":return {"url":save_source(db,data)}
             if action=="reject":
                 inbox.reject(db,data["kind"],data["subject"],data.get("comment",""),data["expected"]);return {}
             if action=="watch-offers":
+                update_schedule.configure(db,"chats",2 if data.get("enabled") is True else 0)
                 put(db,"offer_watch","1" if data.get("enabled") is True else "0");return {}
             if action=="open-wa-draft" and mode=="work":return sender.open_draft(db,data["villa"],data["thread"],data["body"])
             if action=="refresh-status":return refresh.summary(db,data.get("id"))
             if action=="market-history":return market.save(db,data["items"],data["stamp"])
-            if action=="manual-reply":
+            if action=="send-notes":
+                db.execute("BEGIN IMMEDIATE")
+                vid,channel,thread,notes,nonce=(data.get(k) for k in ("villa","channel","thread","notes","nonce"))
+                if not isinstance(notes,str) or not 0<len(notes.strip())<=4000 or not re.fullmatch(r"[\w-]{12,80}",nonce or ""):
+                    raise ValueError("Введите мысли для ответа, до 4000 символов.")
+                key=uid("manual-reply",vid,nonce)
+                old=db.execute("SELECT * FROM note_replies WHERE id=?",(key,)).fetchone()
+                if old:
+                    if (old["channel"],old["thread"],old["notes"])!=(channel,thread,notes.strip()):raise ValueError("Изменился текст или получатель")
+                    return {"id":key,"state":old["state"]}
                 if setting(db,"paused")=="1":raise ValueError("Пайплайн на паузе")
+                if {"channel":channel,"thread":thread} not in inbox.contacts(db,vid,mode=="demo"):
+                    raise ValueError("Выбери переписку этой виллы.")
+                db.execute("""INSERT INTO note_replies(id,villa,channel,thread,notes,nonce,run,stamp,state)
+                    VALUES(?,?,?,?,?,?,?,?,'composing')""",(key,vid,channel,thread,notes.strip(),nonce,setting(db,"run_id"),now()))
+                return {"id":key,"state":"composing"}
+            if action=="manual-reply":
+                if "cancel" in data:
+                    if mode!="work":raise ValueError("Нужна рабочая переписка")
+                    return outreach.cancel_reply(db,data["villa"],data["cancel"])
+                if setting(db,"paused")=="1":raise ValueError("Пайплайн на паузе")
+                if "retry" in data:
+                    if mode!="work" or setting(db,"contact_transport")!="browser":raise ValueError("Нужна браузерная отправка")
+                    db.execute("BEGIN IMMEDIATE")
+                    return outreach.retry(self,db,data["villa"],data["retry"],manual_reply=True)
                 key=inbox.queue_reply(db,data["villa"],data["channel"],data["thread"],data["body"],data["nonce"],mode=="demo")
-                if mode=="work" and setting(db,"contact_transport")=="browser":return outreach.enqueue(self,db,key,inquiry=False)
-                if mode=="work" and data["channel"]=="whatsapp":threading.Thread(target=sender.dispatch,args=(self,key),daemon=True).start()
-                return {"id":key}
+                return self.deliver_reply(db,mode,key,data["channel"])
             if action=="reset-demo":
                 if mode!="demo":raise ValueError("Сброс доступен только для учебной базы")
                 for tbl in ("chat_refresh","market_chats","threads","messages","drafts","proposals","windows","travel","sources","captures","activity","settings","villas"):
@@ -404,6 +533,34 @@ class App:
                 return {"state":state}
             raise ValueError("Неизвестная команда")
 
+    def deliver_reply(self,db,mode,key,channel):
+        if mode=="work" and setting(db,"contact_transport")=="browser":
+            return outreach.enqueue(self,db,key,inquiry=False)
+        if mode=="work" and channel=="whatsapp":
+            threading.Thread(target=sender.dispatch,args=(self,key),daemon=True).start()
+        return {"id":key}
+
+    def prepare_next_reply(self,mode):
+        with self.db(mode) as db:
+            row=db.execute("SELECT * FROM note_replies WHERE state='composing' ORDER BY rowid LIMIT 1").fetchone()
+            if not row:return False
+            job=dict(row)
+        try:
+            answer=self.action(mode,"compose-reply",job)
+            with self.db(mode) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM note_replies WHERE id=? AND state='composing'",(job["id"],)).fetchone():return True
+                if setting(db,"paused")=="1" or setting(db,"run_id")!=job["run"]:
+                    db.execute("UPDATE note_replies SET state='superseded' WHERE id=?",(job["id"],))
+                    return True
+                key=inbox.queue_reply(db,job["villa"],job["channel"],job["thread"],answer["body"],job["nonce"],mode=="demo")
+                db.execute("UPDATE note_replies SET state='queued' WHERE id=?",(key,))
+                self.deliver_reply(db,mode,key,job["channel"])
+        except Exception as exc:
+            with self.db(mode) as db:
+                db.execute("UPDATE note_replies SET state='failed',error=? WHERE id=? AND state='composing'",(str(exc)[:400],job["id"]))
+        return True
+
     def bridge_call(self,path,data):
         with self.db("work") as db:
             if path in ("catalog","refresh-plan"):put(db,"extension_seen",now())
@@ -418,7 +575,8 @@ class App:
             if path=="send-permit":
                 row=db.execute("SELECT state FROM drafts WHERE id=? AND channel=? AND thread=?",
                     (data.get("id"),data.get("channel"),data.get("thread"))).fetchone()
-                return {"allowed":bool(active and run_id and data.get("run")==run_id and row and row["state"]=="inflight")}
+                return {"allowed":bool(active and run_id and data.get("run")==run_id and row and row["state"]=="inflight"
+                                       and not restriction(db,data["channel"]))}
             if not active and path not in ("catalog","receipt"):
                 if path=="refresh-plan":return {"stopped":True}
                 if path=="manual-routes":return {"routes":[]}
@@ -432,15 +590,22 @@ class App:
                 if path=="reserve-listing":return {"open":False,"full":True}
                 raise ValueError("Поиск этой партии завершён")
             if path=="source-plan" and setting(db,"search_chat"):return {}
+            if path in ("source-plan","reserve-listing") and restriction(db,"facebook"):
+                return {"open":False,"reason":restriction(db,"facebook")} if path=="reserve-listing" else {}
+            if path=="wa-web-plan" and restriction(db,"whatsapp"):return {"phones":[]}
             if path=="reserve-listing":
+                db.execute("BEGIN IMMEDIATE")
+                if setting(db,"run_id")!=run_id or setting(db,"paused")=="1" or search_progress.terminal(db):
+                    return {"open":False,"full":True}
                 url=clean_url(data.get("url"))
                 if not re.fullmatch(r"https://www\.facebook\.com/marketplace/item/\d+/",url):
                     raise ValueError("Нужна ссылка Marketplace")
                 seen=json.loads(setting(db,"run_urls","[]"))
-                if db.execute("SELECT 1 FROM villas WHERE id=?",(uid("villa",url),)).fetchone():
+                if (db.execute("SELECT 1 FROM villas WHERE id=?",(uid("villa",url),)).fetchone() or
+                    db.execute("SELECT 1 FROM listing_aliases WHERE url=?",(url,)).fetchone()):
                     return {"open":False,"full":len(seen)>=15}
                 if url in seen or len(seen)>=15:return {"open":False,"full":len(seen)>=15}
-                batch_items(db,[{"url":url}])
+                if not batch_items(db,[{"url":url}]):return {"open":False,"full":True}
                 put(db,"progress_item",url)
                 return {"open":True}
             if path=="source-plan":
@@ -554,6 +719,13 @@ class App:
 
     def tick(self):
         with self.db("work") as db:
+            schedule=update_schedule.read(db)
+        clock=datetime.now(BALI)
+        if update_schedule.due(schedule["search"],clock):
+            self.action("work","start-run",{"scheduled":True})
+        if update_schedule.due(schedule["chats"],clock):
+            refresh.begin(self,"work",user_requested=True,scheduled=True)
+        with self.db("work") as db:
             if setting(db,"paused")=="1":return
             search_progress.expire_start(db)
             browser_only=setting(db,"contact_transport")=="browser"
@@ -572,15 +744,13 @@ class App:
             except Exception as e:
                 with self.db("work") as db:put(db,"health:"+name,now()+" · "+str(e)[:200])
         with self.db("work") as db:
-            last_check=db.execute("SELECT started FROM chat_refresh ORDER BY rowid DESC LIMIT 1").fetchone()
-            watch=setting(db,"offer_watch")=="1" or (setting(db,"inbox_enabled")=="1" and setting(db,"paused")!="1")
-            auto_read=watch and (not last_check or datetime.now(BALI)-datetime.fromisoformat(last_check[0])>=timedelta(seconds=120))
-        if auto_read:refresh.begin(self,"work")
-        with self.db("work") as db:
             decline=db.execute("""SELECT d.id FROM drafts d JOIN manual_replies r USING(id) WHERE d.purpose='Отказ от замены'
                 AND d.state='armed' AND (d.channel='whatsapp' OR ?) AND r.expires>? ORDER BY d.stamp LIMIT 1""",(browser_only,now())).fetchone()
             if decline and setting(db,"contact_transport")=="browser":
-                outreach.enqueue(self,db,decline[0],inquiry=False)
+                try:outreach.enqueue(self,db,decline[0],inquiry=False)
+                except ValueError as exc:
+                    db.execute("UPDATE drafts SET state='failed' WHERE id=? AND state='armed'",(decline[0],))
+                    db.execute("UPDATE manual_replies SET error=? WHERE id=?",(str(exc),decline[0]))
                 decline=None
         if decline:sender.dispatch(self,decline[0])
         if collecting:scan_sources(self)
@@ -588,7 +758,7 @@ class App:
             from language import review
             run("Разбор ответов",60,lambda db:review(db,cfg["local_model"]))
         if g:
-            run("Календарь",15,lambda db:reconcile_calendar(db,g))
+            if cfg.get("calendar_id"):run("Календарь",15,lambda db:reconcile_calendar(db,g))
             if cfg.get("sheet_sync"):run("Таблица",90,lambda db:None if setting(db,"fresh_search_from") else SheetSync(g,cfg["sheet_id"]).sync(db,cfg["sheet_name"]))
             if cfg.get("journal_sheet_id"):run("Журнал",120,lambda db:SheetSync(g,cfg["journal_sheet_id"]).journal(db))
         if cfg.get("telegram_token") and cfg.get("telegram_chat"):
@@ -600,10 +770,18 @@ class App:
 def handler(app, mobile=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
-        def reply(self,code,body,content="application/json; charset=utf-8",cache="no-store"):
+        def reply(self,code,body,content="application/json; charset=utf-8",cache="no-store",etag=None):
             raw=body if isinstance(body,bytes) else json.dumps(body,ensure_ascii=False).encode()
-            self.send_response(code);self.send_header("Content-Type",content);self.send_header("Content-Length",str(len(raw)))
+            self.send_response(code);self.send_header("Content-Type",content)
+            if len(raw)>=1024 and content.startswith(("application/json","text/","image/svg+xml")):
+                self.send_header("Vary","Accept-Encoding")
+                encodings=self.headers.get("Accept-Encoding","")
+                if "gzip" in (token.strip().lower() for token in encodings.split(",")):
+                    raw=gzip.compress(raw,compresslevel=4)
+                    self.send_header("Content-Encoding","gzip")
+            self.send_header("Content-Length",str(len(raw)))
             self.send_header("Cache-Control",cache);self.send_header("X-Content-Type-Options","nosniff")
+            if etag:self.send_header("ETag",etag)
             self.send_header("Referrer-Policy","no-referrer");self.send_header("X-Frame-Options","DENY")
             self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' https: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'")
             self.end_headers();self.wfile.write(raw)
@@ -620,22 +798,40 @@ def handler(app, mobile=None):
             try:
                 if not self.guard():return
                 p=urlsplit(self.path);q=parse_qs(p.query)
+                if mobile and p.path.startswith("/_scout/media/"):
+                    if not hmac.compare_digest(self.headers.get("X-Scout-Media-Key",""),mobile.key):
+                        return self.reply(404,{})
+                    with contextlib.closing(inbox.readonly(app.root/"work.sqlite")) as db:
+                        if p.path=="/_scout/media/catalog":return self.reply(200,preview_sync.catalog(db))
+                        villa=re.fullmatch(r"/_scout/media/([a-f0-9]{24})",p.path)
+                        slots=q.get("slot",[])
+                        if villa and slots and all(str(i) in [str(n) for n in range(1,PHOTO_LIMIT+1)] for i in slots):
+                            return self.reply(200,preview_sync.bundle(db,villa[1],set(map(int,slots))),"application/x-tar")
+                    return self.reply(404,{})
                 if mobile and not mobile.readable(p.path,q):return self.reply(404,{})
                 if p.path=="/api/state":
-                    state=app.state(q.get("mode",["work"])[0])
+                    compact=q.get("view")==["shortlist"]
+                    state=app.state(q.get("mode",["work"])[0],shortlist=compact)
                     if mobile:
                         state.pop("paths",None)
                         state.pop("config",None)
                         state["remote"]=True
+                    if compact:
+                        version={k:v for k,v in state.items() if k not in ("now","search_progress","refresh")}
+                        etag='"'+uid(version)+'"'
+                        if self.headers.get("If-None-Match")==etag:return self.reply(304,b"",etag=etag)
+                        return self.reply(200,state,etag=etag)
                     return self.reply(200,state)
                 if p.path=="/api/run-progress":
                     mode=q.get("mode",["work"])[0]
-                    with app.db(mode) as db:return self.reply(200,dict(search_progress.snapshot(db,mode),ui_revision=ui_revision()))
+                    with app.db(mode) as db:
+                        db.execute("BEGIN")
+                        progress=dict(search_progress.snapshot(db,mode),refresh=refresh.summary(db),ui_revision=ui_revision())
+                    return self.reply(200,progress)
                 if p.path=="/api/offers":
                     with app.db(q.get("mode",["work"])[0]) as db:
                         questions=inbox.viewing_questions(db)
-                        offers=[dict(r,viewing_question=questions.get(r["id"],"")) for r in db.execute(
-                            "SELECT id,title,offer_review FROM villas WHERE closed=0 AND offer_review IN ('pending','accepted')") if r["offer_review"]=="pending" or r["id"] in questions]
+                        offers=[dict(r,viewing_question=questions.get(r["id"],"")) for r in inbox.viewable_offers(db).values() if not r["deferred"]]
                     return self.reply(200,offers)
                 capture=re.fullmatch(r"/listing-maps/(work|demo)/([0-9a-f]{24})",p.path)
                 if capture:
@@ -643,18 +839,31 @@ def handler(app, mobile=None):
                         row=db.execute("SELECT bytes FROM listing_maps WHERE villa=?",(capture[2],)).fetchone()
                     return self.reply(200,row[0],image_type(row[0])) if row else self.reply(404,{})
                 asset=re.fullmatch(r"/photos/(work|demo)/([0-9a-f]{24})/([1-9]\d*)",p.path)
-                if asset and int(asset[3])<=PHOTO_LIMIT:
-                    with contextlib.closing(inbox.readonly(app.root/(asset[1]+".sqlite"))) as db:
-                        img=db.execute("SELECT bytes,mime FROM villa_photos WHERE villa=? AND slot=?",(asset[2],asset[3])).fetchone()
-                    return self.reply(200,img[0],img[1],"private, max-age=300") if img and img[0] else self.reply(404,{})
+                preview=preview_sync.PHOTO.fullmatch(p.path)
+                if asset or preview:
+                    mode,villa,slot=asset.groups() if asset else ("work",preview[1],preview[2])
+                    if int(slot)>PHOTO_LIMIT:return self.reply(404,{})
+                    with contextlib.closing(inbox.readonly(app.root/(mode+".sqlite"))) as db:
+                        img=db.execute("SELECT bytes,mime,revision FROM villa_photos WHERE villa=? AND slot=?",(villa,slot)).fetchone()
+                    if not img or not img[0] or (preview and img[2]!=preview[3]):return self.reply(404,{})
+                    raw=img[0]
+                    variant=preview[4] if preview else q.get("preview",[""])[0]
+                    if variant in preview_sync.VARIANTS:
+                        raw=photo_preview(raw,variant)
+                    cache="private, max-age=2592000, immutable" if preview or q.get("v")==[img[2]] else "private, max-age=300"
+                    return self.reply(200,raw,image_type(raw) or img[1],cache)
                 if p.path=="/oauth":
                     with app.db("work") as db:Google(app.root,read_config(app.root)).finish(db,f"http://127.0.0.1:{PORT}",q.get("state",[""])[0],q.get("code",[""])[0])
                     self.send_response(303);self.send_header("Location","/");self.end_headers();return
                 files={"/":("index.html","text/html"),"/app.js":("app.js","text/javascript"),"/inbox.js":("inbox.js","text/javascript"),"/screenshot.js":("screenshot.js","text/javascript"),"/style.css":("style.css","text/css")}
+                if p.path in mobile_access.WEB_APP_FILES:
+                    file=mobile_access.TOUCH_ICONS.get(p.path,p.path[1:])
+                    cache="public, max-age=86400" if file!="app.webmanifest" else "no-cache"
+                    return self.reply(200,(BASE/"web"/file).read_bytes(),mobile_access.WEB_APP_FILES[p.path],cache)
                 if p.path=="/search-area.png":return self.reply(200,(BASE/"web"/"search-area.png").read_bytes(),"image/png")
                 files.update({"/"+file:(file,mime) for file,mime in (
                     ("scout.css","text/css"),("scout-logo.svg","image/svg+xml"),("scout-icon.svg","image/svg+xml"),("scout-mark.svg","image/svg+xml"),("whatsapp.svg","image/svg+xml"),
-                    ("progress.js","text/javascript"),("progress.css","text/css"),("map-import.html","text/html"),("market-import.html","text/html"),("hit-import.html","text/html"),("hit-import.js","text/javascript"),("area.html","text/html"),("area.js","text/javascript"),("area-view.js","text/javascript"),("area.css","text/css"))})
+                    ("progress.js","text/javascript"),("progress.css","text/css"),("map-import.html","text/html"),("video-cover.html","text/html"),("market-import.html","text/html"),("group-import.html","text/html"),("hit-import.html","text/html"),("hit-import.js","text/javascript"),("area.html","text/html"),("area.js","text/javascript"),("area-view.js","text/javascript"),("area.css","text/css"))})
                 if p.path in files:
                     file,ct=files[p.path]
                     body=(BASE/"web"/file).read_bytes()
@@ -708,12 +917,15 @@ def main():
         mobile_server=ThreadingHTTPServer(("127.0.0.1",args.mobile_port),handler(app,access))
     server=ThreadingHTTPServer(("127.0.0.1",PORT),handler(app))
     with app.db("work") as db:
+        db.execute("BEGIN IMMEDIATE")
+        outreach.recover_outbox(db)
         continuing=bool(args.continue_run and args.continue_run==setting(db,"run_id") and setting(db,"paused")=="0")
         if continuing and not search_progress.terminal(db) and search_progress.snapshot(db,"work")["phase"] in ("complete","source_error"):
             search_progress.end(db,search_progress.snapshot(db,"work")["phase"])
         if continuing and not setting(db,"progress_run"):
             search_progress.begin(db,args.continue_run)
-    if not continuing:app.action("work","stop-run",{})
+    if not continuing:
+        with app.db("work") as db:set_running(db,False)
     stopped=threading.Event()
     def worker():
         from photo_matches import index_missing
@@ -727,6 +939,24 @@ def main():
             try:app.tick()
             except Exception as e:print("Coordinator:",type(e).__name__,file=sys.stderr)
             stopped.wait(4)
+    def reply_worker():
+        while not stopped.is_set():
+            try:
+                worked=app.prepare_next_reply("work")
+                worked=app.prepare_next_reply("demo") or worked
+            except Exception as exc:
+                print("Reply preparation:",type(exc).__name__,file=sys.stderr)
+                worked=False
+            if not worked:stopped.wait(2)
+    def dispatch_worker():
+        while not stopped.is_set():
+            app.outbox_ready.clear()
+            try:outreach.wake_pending(app)
+            except Exception as exc:
+                print("Reply dispatch:",type(exc).__name__,file=sys.stderr)
+            app.outbox_ready.wait(4)
+    threading.Thread(target=dispatch_worker,daemon=True).start()
+    threading.Thread(target=reply_worker,daemon=True).start()
     if mobile_server:
         threading.Thread(target=mobile_server.serve_forever,daemon=True).start()
     threading.Thread(target=worker,daemon=True).start()

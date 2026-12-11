@@ -28,14 +28,15 @@ def set_running(db, running):
         from core import uid
         for row in db.execute("SELECT villa FROM search_cards WHERE review='contacted'").fetchall():
             key=uid("manual-reply",row["villa"],uid("availability",row["villa"],run_id))
-            draft=db.execute("SELECT state FROM drafts WHERE id=?",(key,)).fetchone()
+            draft=db.execute("SELECT state FROM drafts WHERE id=? AND id NOT IN (SELECT id FROM browser_reply_dispatch)",(key,)).fetchone()
             if draft and draft["state"] in ("armed","queued","login_wait","expired","failed"):
                 db.execute("""UPDATE search_cards SET review=CASE WHEN return_to_excluded=1 THEN 'excluded'
                     WHEN lease_term!='' THEN 'yearly' ELSE 'new' END,return_to_excluded=0 WHERE villa=?""",(row["villa"],))
+    db.execute("UPDATE note_replies SET state='superseded' WHERE state='composing'")
     put(db, "paused", "1")
     put(db, "run_id", "")
     put(db, "delivery_until", "")
-    db.execute("UPDATE drafts SET state='superseded' WHERE state IN ('armed','queued','login_wait')")
+    db.execute("UPDATE drafts SET state='superseded' WHERE state IN ('armed','queued','login_wait') AND id NOT IN (SELECT id FROM browser_reply_dispatch)")
     db.execute("UPDATE drafts SET state='uncertain' WHERE state='inflight'")
     stopped = json.dumps({"state": "stopped", "detail": "Прогон остановлен пользователем"}, ensure_ascii=False)
     db.execute("UPDATE browser_inbox_plan SET result=? WHERE result=''",(stopped,))

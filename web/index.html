@@ -1,8 +1,21 @@
 <!doctype html>
 <html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="villa-ui-revision" content="__UI_REVISION__">
-<title>Bali Villa Scout</title><link rel="icon" href="/scout-icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/area.css"><link rel="stylesheet" href="/progress.css"><link rel="stylesheet" href="/scout.css"><script defer src="/area.js"></script><script defer src="/area-view.js"></script><script defer src="/screenshot.js"></script><script defer src="/progress.js"></script><script defer src="/app.js"></script><script defer src="/inbox.js"></script>
-<body><main><header class="scout-header"><h1><picture><source media="(max-width:650px)" srcset="/scout-mark.svg"><img src="/scout-logo.svg" alt="Bali Villa Scout"></picture></h1>
+<title>Bali Villa Scout</title>
+<meta name="application-name" content="Bali Villa Scout">
+<meta name="apple-mobile-web-app-title" content="Bali Villa Scout">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="/app.webmanifest?v=114b454de01f">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/scout-icon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon-180x180.png?v=114b454de01f">
+<link rel="apple-touch-icon" sizes="167x167" href="/apple-touch-icon-167x167.png?v=114b454de01f">
+<link rel="apple-touch-icon" sizes="152x152" href="/apple-touch-icon-152x152.png?v=114b454de01f">
+<link rel="apple-touch-icon" sizes="120x120" href="/apple-touch-icon-120x120.png?v=114b454de01f">
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/area.css"><link rel="stylesheet" href="/progress.css"><link rel="stylesheet" href="/scout.css"><script defer src="/area.js"></script><script defer src="/area-view.js"></script><script defer src="/screenshot.js"></script><script defer src="/progress.js"></script><script defer src="/app.js"></script><script defer src="/inbox.js"></script>
+<body><main><header class="scout-header"><h1><img src="/scout-logo.svg" alt="Bali Villa Scout"></h1>
 <div class="scout-tools" role="group" aria-label="Действия">
   <div class="scout-action-group">
     <button id="refresh" class="tool-icon" type="button" aria-label="Обновить чаты" title="Обновить чаты" disabled>
@@ -11,12 +24,15 @@
     <button id="start-run" class="tool-icon" type="button" aria-label="Найти новые объявления" title="Найти новые объявления" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H5a1 1 0 0 0-1 1v15a1 1 0 0 0 1 1h6M7.5 7h6m-6 4h4"/><path class="action-accent" d="M14 12a4 4 0 1 1-1.2 4M14 9v3.5h3.5"/></svg>
     </button>
+    <button id="schedule-button" class="tool-icon" type="button" aria-label="Частота обновления" title="Частота обновления" disabled>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path class="action-accent" d="M12 7v5l3.5 2"/></svg>
+    </button>
     <button id="stop-run" class="tool-icon" type="button" aria-label="Остановить" title="Остановить" disabled>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 8 8 8m0-8-8 8"/></svg>
     </button>
   </div>
   <details id="run-progress" hidden>
-    <summary aria-controls="activity-report"><span>Логи</span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
+    <summary aria-label="Логи" title="Логи" aria-controls="activity-report"><span>Логи</span><svg class="log-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5z M8 9h8 M8 12h8 M8 15h5"/></svg><svg class="log-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg></summary>
     <div id="activity-report">
       <section class="log-section" aria-labelledby="search-log-title">
         <h2 id="search-log-title">Поиск объявлений</h2>

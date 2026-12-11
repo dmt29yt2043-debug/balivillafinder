@@ -15,7 +15,8 @@ const assert=require('node:assert/strict');
   try{
     await new Promise((resolve,reject)=>{app.stdout.once('data',resolve);app.once('error',reject);app.once('exit',c=>reject(Error('server exit '+c)))});
     browser=await chromium.launch({headless:true,executablePath:'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',args:['--disable-background-networking','--disable-component-update']});
-    const ctx=await browser.newContext({viewport:{width:1280,height:900}});
+    const mobile=process.env.SCOUT_MOBILE_TEST==='1';
+    const ctx=await browser.newContext({viewport:{width:mobile?390:1280,height:mobile?844:900},isMobile:mobile,hasTouch:mobile});
     await ctx.route('**/*',r=>new URL(r.request().url()).origin===url?r.continue():r.abort());
     const page=await ctx.newPage();const errors=[];page.on('pageerror',e=>errors.push(e.message));
     const listing='https://www.facebook.com/marketplace/item/123/';
@@ -32,14 +33,25 @@ const assert=require('node:assert/strict');
     ];
     const api='**/api/state?mode=work';
     const messengerFailure={channel:'messenger',state:'failed',error:'Messenger ожидает выбора по восстановлению истории на этом устройстве.'};
+    const started='2026-12-09T22:11:45+08:00';
+    const chatFixture={id:'test-check',started,whatsapp:{state:'partial',checked:1,total:3,added:0,detail:'Нет локальной переписки: +62000001, +62000002'},
+      messenger:{state:'offline',previous:{started,checked:4,total:4,added:0}}};
+    const progressApi='**/api/run-progress?mode=work';
+    await page.route(progressApi,async route=>{
+      const response=await route.fetch(),body=await response.json();
+      await route.fulfill({response,json:{...body,refresh:chatFixture}});
+    });
     await page.route(api,async route=>{
       const response=await route.fetch(), body=await response.json();
       body.villas=fixtures.map(v=>({...v,available:v.id==='listed'?'available':'unknown',current_search:v.id==='gallery'}));
       body.search_cards=fixtures.map(v=>({villa:v.id,review:v.id==='private'?'contacted':'rejected',published:'2026-12-06'}));
       body.inquiries={private:messengerFailure};
-      const started='2026-12-09T22:11:45+08:00';
-      body.refresh={id:'test-check',started,whatsapp:{state:'partial',checked:1,total:3,added:0,detail:'Нет локальной переписки: +62000001, +62000002'},
-        messenger:{state:'offline',previous:{started,checked:4,total:4,added:0}}};
+      body.refresh=chatFixture;
+      const today=body.now.slice(0,10);
+      const weekAgo=new Date(Date.parse(today)-7*86400000).toISOString().slice(0,10);
+      body.source_intake=[{day:today,source:'feed-a',title:'Лента A',count:2},
+        {day:today,source:'feed-b',title:'Лента B',count:3},{day:weekAgo,source:'feed-a',title:'Лента A',count:1}];
+      body.source_screening=[{day:today,source:'feed-b',title:'Лента B',seen:12,checked:8,matched:4}];
       body.proposals=fixtures.map(v=>({villa:v.id,title:v.title,url:v.url,pin,state:'confirmed',start:'2026-12-04T10:00+08:00'}));
       await route.fulfill({response,json:body});
     });
@@ -59,27 +71,46 @@ const assert=require('node:assert/strict');
     const menu=page.locator('#tabs');
     assert.equal(await menu.locator('button svg').count(),8);
     assert.equal(await menu.getByRole('button',{name:'Обзор',exact:true}).count(),0);
-    await tasksTab.hover();
-    await tasksTab.locator('.nav-tip').waitFor();
+    if(!mobile){
+      await tasksTab.hover();
+      await tasksTab.locator('.nav-tip').waitFor();
+    }
     assert.equal(await menu.getByRole('button',{name:'Доступны',exact:true}).count(),0);
     assert.equal(await menu.getByRole('button',{name:'Черновики',exact:true}).count(),0);
-    await tasksTab.click();
+    if(mobile)await tasksTab.tap();else await tasksTab.click();
     await page.getByRole('heading',{name:'Что искать',exact:true}).waitFor();
     const assignment=page.locator('.assignment');
+    const intake=assignment.getByRole('region',{name:'Пополнение базы'});
+    assert.equal(await intake.locator('.intake-total').innerText(),'5');
+    assert.deepEqual(await intake.locator('tbody td').allTextContents(),['Сумма по источникам','≥12','≥8','≥4','5','Лента B','12','8','4','3','Лента A','—','—','—','2']);
+    const intakeMetric=intake.getByRole('combobox',{name:'Показатель на графике'});
+    await intakeMetric.selectOption('matched');
+    assert.equal(await intake.locator('.intake-total').innerText(),'≥4');
+    await intakeMetric.selectOption('count');
+    await intake.getByRole('button',{name:'Предыдущие 7 дней'}).click();
+    assert.equal(await intake.locator('.intake-total').innerText(),'1');
+    await intake.locator('.intake-day').first().click();
+    await intake.getByText('За этот день данных нет.').waitFor();
+    await intake.getByRole('button',{name:'Следующие 7 дней'}).click();
     assert.equal(await assignment.getByRole('spinbutton',{name:'Потолок аренды, млн IDR в месяц'}).inputValue(),'40');
     const areas=assignment.getByRole('group',{name:'Районы'});
     assert.deepEqual(await areas.locator('button[aria-pressed="true"]').allTextContents(),['Seseh','Pererenan']);
     assert.equal(await assignment.getByRole('slider').count(),3);
     await page.getByRole('button',{name:'Подбор',exact:true}).click();
     assert.deepEqual((await page.locator('.shortlist-filters button').allTextContents()).map(text=>text.split(' · ')[0]),
-      ['Новые','Уточняется','Переписка','Отклонены','Вне условий','Подумать']);
+      ['Новые','Уточняется','Переписка','Просмотр','Отклонены','Вне условий','Подумать']);
     // Exercise the merged grid and conversation previews independently of actual contacts.
+    let dismissedVilla=null,agreedStart=null;
     const focusedRoute=async route=>{
       const response=await route.fetch(),data=await response.json();
-      data.villas=fixtures.map(v=>({...v,available:v.id==='private'?'unknown':'available',offer_review:v.id==='listed'?'pending':''}));
+      data.villas=fixtures.map(v=>({...v,available:v.id==='private'?'unknown':'available',viewable:v.id!=='private',offer_review:v.id==='gallery'?'':'pending'}));
+      data.villas[0].offer_preview={direction:'out',body:'Could you send the exact pin?',state:''};
+      data.villas[1].offer_preview={direction:'in',body:'Here is the map.',state:''};
+      data.villas[1].agreed_start=agreedStart;
       data.search_cards=fixtures.map(v=>({villa:v.id,review:'contacted'}));
       data.inquiries=Object.fromEntries(fixtures.map(v=>[v.id,{
-        reply:'Agent replied',state:'sent',last_direction:v.id==='gallery'?'out':'in',needs_reply:v.id==='gallery'?0:1,
+        reply:'Agent replied',state:'sent',last_direction:v.id==='gallery'?'out':'in',needs_reply:v.id==='gallery'||v.id===dismissedVilla?0:1,
+        last_message:'incoming-'+v.id,last_revision:1,
         last_body:v.id==='gallery'?'My latest reply':'Agent replied',last_stamp:data.now
       }]));
       await route.fulfill({response,json:data});
@@ -88,24 +119,50 @@ const assert=require('node:assert/strict');
     await page.reload();
     const conversationTab=page.locator('.shortlist-filters').getByRole('button',{name:'Переписка · 3. Нужно ответить · 2'});
     await conversationTab.click();
+    assert.equal(await menu.getByRole('button',{name:'Подбор',exact:true}).locator('.nav-count').isVisible(),false);
     assert.equal(await page.locator('#view .needs-reply').count(),2);
     const answered=page.locator('.article-card').filter({hasText:'My latest reply'});
     await answered.locator('.snippet-meta').getByText('Вы',{exact:true}).waitFor();
     assert.equal(await answered.locator('.reply-count').count(),0);
+    const dismissApi=async route=>{
+      const {action,data}=route.request().postDataJSON();
+      if(action!=='dismiss-reply')return route.fallback();
+      assert.deepEqual(data,{villa:'listed',message:'incoming-listed',revision:1});
+      dismissedVilla=data.villa;
+      await route.fulfill({json:{}});
+    };
+    await page.route('**/api/action',dismissApi);
+    const dismissedTile=page.locator('.article-card').filter({hasText:'Listed villa'});
+    await dismissedTile.getByRole('button',{name:'Нужно ответить',exact:true}).click();
+    await page.getByRole('button',{name:'Переписка · 3. Нужно ответить · 1'}).waitFor();
+    assert.equal(await dismissedTile.getByRole('button',{name:'Нужно ответить'}).count(),0);
+    assert.equal(await page.getByRole('dialog').count(),0);
+    assert(await dismissedTile.getByText('Agent replied',{exact:true}).isVisible());
+    await page.unroute('**/api/action',dismissApi);
+    agreedStart='2026-12-11T11:30+08:00';
+    await page.reload();
+    await page.getByRole('button',{name:'Переписка · 2. Нужно ответить · 1'}).click();
+    assert.equal(await page.locator('#view .article-card').filter({hasText:'Villa with photos'}).count(),0);
+    await page.getByRole('button',{name:'Просмотр · 1',exact:true}).click();
+    assert.deepEqual(await page.locator('#view .villa-heading').allTextContents(),['Villa with photos']);
+    await page.getByText('Просмотр · 2026-12-11 11:30 Бали',{exact:true}).waitFor();
     await menu.getByRole('button',{name:'Предложения',exact:true}).click();
     await page.locator('#view .article-card').first().waitFor();
     assert.deepEqual((await page.locator('#view .article-card h3').allTextContents()).sort(),['Listed villa','Villa with photos']);
+    assert.equal(await menu.getByRole('button',{name:'Предложения',exact:true}).locator('.nav-count').textContent(),'2');
+    assert.deepEqual(await page.locator('#view .offer-quote').allTextContents(),['Вы · Could you send the exact pin?','Агент · Here is the map.']);
     await page.unroute(api,focusedRoute);
     await page.reload();
     await page.locator('.shortlist-filters').waitFor();
     const disclosure=page.locator('#run-progress > summary');
-    assert.equal(await disclosure.innerText(),'Логи');
+    assert.equal(await disclosure.getAttribute('aria-label'),'Логи');
     for(const width of [1280,390,320]){
       await page.setViewportSize({width,height:850});
       const buttonBounds=await start.boundingBox(),toggleBounds=await disclosure.boundingBox();
       assert(toggleBounds.x>=buttonBounds.x+buttonBounds.width);
-      assert(Math.abs((toggleBounds.y+toggleBounds.height/2)-(buttonBounds.y+buttonBounds.height/2))<2);
-      assert.equal(await stop.isVisible(),false);
+      if(width>=380)assert(Math.abs((toggleBounds.y+toggleBounds.height/2)-(buttonBounds.y+buttonBounds.height/2))<2);
+      else assert(toggleBounds.y+toggleBounds.height<=buttonBounds.y);
+      assert.equal(await stop.isVisible(),width<=650);
       await disclosure.click();
       assert(await page.locator('#run-report').isVisible());
       const logs=page.locator('#activity-report');
@@ -118,7 +175,7 @@ const assert=require('node:assert/strict');
       await page.keyboard.press('Escape');
       assert.equal(await page.locator('#run-progress').getAttribute('open'),null);
     }
-    await page.setViewportSize({width:1280,height:900});
+    await page.setViewportSize({width:mobile?390:1280,height:mobile?844:900});
     assert.equal(await page.locator('#sync-result').count(),0);
     await page.locator('nav').getByRole('button',{name:'Вся переписка',exact:true}).click();
     const missingChats=page.locator('#sync-result details');
@@ -210,7 +267,7 @@ const assert=require('node:assert/strict');
       });
       assert(contained,'Seven thumbnails should fit the card at '+width+'px');
     }
-    await page.setViewportSize({width:1280,height:900});
+    await page.setViewportSize({width:mobile?390:1280,height:mobile?844:900});
     assert.equal(await page.locator('#view .villa-heading').count(),3);
     const decisions=page.getByRole('group',{name:'Отбор вилл'}),availability=page.getByRole('group',{name:'Доступность виллы'});
     await page.getByRole('button',{name:'Вся база · 3'}).click();
@@ -227,11 +284,21 @@ const assert=require('node:assert/strict');
     await page.getByRole('button',{name:'Этот прогон · 1'}).click();
     await galleryTile.getByRole('button',{name:'Следующее фото'}).click();
     const messengerThread='https://www.facebook.com/messages/e2ee/t/789';
-    let manualSends=0;
+    let manualSends=0,noteSends=0,lastSentBody='',manualViewing=0;
     const suggestion='Thanks for the location!';
     const chatApi=async route=>{
       const request=route.request().postDataJSON();
-      if(request?.action==='manual-reply'){manualSends++;return route.fulfill({json:{}})}
+      if(request?.action==='villa-status'&&request.data.villa==='gallery'){
+        manualViewing=Number(request.data.status==='viewing_agreed');
+        return route.fulfill({json:{available:'unknown',manual_viewing:manualViewing,visit:'none',closed:0}});
+      }
+      if(request?.action==='manual-reply'){manualSends++;lastSentBody=request.data.body;return route.fulfill({json:{}})}
+      if(request?.action==='send-notes'){
+        noteSends++; assert(request.data.nonce);
+        assert.equal(request.data.notes,'Уточни про шум');
+        assert.equal(request.data.thread,'62812345678');
+        return route.fulfill({json:{state:'composing'}});
+      }
       if(request?.action==='suggest-reply'&&request.data.villa==='gallery'){
         const answer=request.data.channel==='whatsapp'?{id:'test-pin',revision:1,body:suggestion}:{};
         return route.fulfill({json:answer});
@@ -242,9 +309,9 @@ const assert=require('node:assert/strict');
       if(request?.action!=='villa-detail'||request.data.villa!=='gallery')return route.continue();
       const previous='2026-12-09T20:15:00+08:00',latest='2026-12-09T20:30:00+08:00';
       await route.fulfill({json:{
-        available:'unknown',personal_note:'',replies:[],
+        available:'unknown',manual_viewing:manualViewing,personal_note:'',replies:[],
         messages:[
-          {villa:'gallery',channel:'messenger',thread:messengerThread,stamp:previous,body:'Earlier reply',direction:'in'},
+          {villa:'gallery',channel:'messenger',thread:messengerThread,stamp:previous,body:'The house is here ('+pin+').',direction:'in'},
           {id:'test-pin',revision:1,villa:'gallery',channel:'whatsapp',thread:'62812345678',stamp:latest,body:'Here is the location: -8.646, 115.130',direction:'in'}
         ],
         routes:[{channel:'whatsapp',thread:'62812345678'},{channel:'messenger',thread:listing},{channel:'messenger',thread:messengerThread}]
@@ -257,7 +324,17 @@ const assert=require('node:assert/strict');
     const whatsappLink=detail.getByRole('link',{name:'Открыть в WhatsApp',exact:true});
     const messengerLink=detail.getByRole('link',{name:'Открыть в Facebook Messenger',exact:true});
     await whatsappLink.waitFor();
+    const statusMenu=detail.getByRole('combobox',{name:'Доступность виллы'});
+    await statusMenu.selectOption({label:'Просмотр согласован'});
+    await detail.locator('.flag.green').filter({hasText:'Просмотр согласован'}).waitFor();
+    assert.equal(await statusMenu.inputValue(),'unknown');
+    await statusMenu.selectOption({label:'Снять отметку о просмотре'});
+    await detail.locator('.flag.green').filter({hasText:'Просмотр согласован'}).waitFor({state:'hidden'});
     const mapLink=detail.getByRole('link',{name:'Открыть в картах',exact:true});
+    const messagePin=detail.locator('.message-list').getByRole('link',{name:pin,exact:true});
+    assert.equal(await messagePin.getAttribute('href'),pin);
+    assert.equal(await messagePin.getAttribute('target'),'_blank');
+    assert.equal(await messagePin.evaluate(a=>a.parentElement.textContent),'The house is here ('+pin+').');
     assert.equal(await mapLink.getAttribute('href'),'https://www.google.com/maps/search/?api=1&query=-8.646%2C115.13');
     assert.equal(await mapLink.getAttribute('target'),'_blank');
     assert.equal(await whatsappLink.getAttribute('href'),'whatsapp://send?phone=62812345678');
@@ -281,8 +358,21 @@ const assert=require('node:assert/strict');
     await viewer.getByRole('button',{name:'Закрыть'}).click();
     assert.equal(await detail.locator('.gallery-count').innerText(),'1 / 2');
     const composer=detail.getByLabel('Текст ответа');
-    await detail.getByText('Вариант ответа · можно изменить').waitFor();
+    assert.equal(await composer.inputValue(),'');
+    const preview=detail.locator('.reply-suggestion');
+    await preview.getByText(suggestion,{exact:true}).waitFor();
+    await detail.getByRole('button',{name:'Вставить предложенный ответ'}).click();
     assert.equal(await composer.inputValue(),suggestion);
+    await composer.fill('');
+    await preview.getByText(suggestion,{exact:true}).waitFor();
+    assert.equal(manualSends,0);
+    await detail.getByRole('button',{name:'Взять мысли и ответить'}).click();
+    await detail.getByLabel('Мои мысли').fill('Уточни про шум');
+    await detail.getByRole('button',{name:'Отправить',exact:true}).click();
+    await detail.getByText('Принято. Подготовим и отправим ответ в этот чат.').waitFor();
+    assert.equal(noteSends,1);
+    assert.equal(manualSends,0);
+    await detail.getByRole('button',{name:'Написать ответ',exact:true}).click();
     await composer.fill('Thanks, we will check the map.');
     await detail.getByRole('button',{name:'Закрыть'}).click();
     await galleryTile.getByRole('button',{name:/Открыть карточку · Villa with photos · фото/}).click();
@@ -293,6 +383,10 @@ const assert=require('node:assert/strict');
     const beforeKey=await detail.locator('.gallery-count').innerText();
     await page.keyboard.press('ArrowRight');
     assert.equal(await detail.locator('.gallery-count').innerText(),beforeKey);
+    await detail.getByRole('button',{name:'Отправить',exact:true}).click();
+    await detail.getByText(/Ответ в очереди/).waitFor();
+    assert.equal(lastSentBody,'Thanks, we will check the map.');
+    assert.equal(manualSends,1);
     await detail.getByRole('button',{name:'Закрыть'}).click();
     await page.goto(url+'/#overview');await page.reload();
     const privateCard=page.locator('.card').filter({hasText:'Private villa'});
@@ -306,6 +400,9 @@ const assert=require('node:assert/strict');
     assert.equal(await blockedTile.getByRole('button',{name:'Фото и карта'}).count(),0);
     await blockedTile.getByRole('button',{name:'Открыть карточку · Private villa',exact:true}).click();
     await detail.getByText('Запрос агенту не отправлен',{exact:true}).waitFor();
+    assert.equal(await detail.getByText('Сообщение агенту',{exact:true}).count(),0);
+    assert(await detail.locator('.contact-status').evaluate(el=>
+      Boolean(el.compareDocumentPosition(el.parentElement.querySelector('.message-list')) & Node.DOCUMENT_POSITION_PRECEDING)));
     assert.equal(await mapLink.getAttribute('href'),pin);
     const restoreHistory=detail.getByRole('link',{name:'Открыть Messenger для восстановления'});
     await restoreHistory.waitFor();
@@ -314,6 +411,7 @@ const assert=require('node:assert/strict');
     await detail.getByRole('button',{name:'Закрыть'}).click();
     await page.unroute('**/api/action',chatApi);
     await page.unroute(api);
+    await page.unroute(progressApi);
     await showFixture(true);
     await page.getByText('Villa Sari · сад в Переренане',{exact:true}).first().waitFor();
     await page.getByRole('button',{name:'Подтвердить время',exact:true}).click();
@@ -525,7 +623,7 @@ const assert=require('node:assert/strict');
     assert.equal(blocked.status,403);
     const unauthorized=await fetch(url+'/bridge/catalog',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
     assert.equal(unauthorized.status,403);
-    console.log('PASS: desktop, mobile, six stages, demo approval, isolated work draft, settings and request guards');
+    console.log('PASS: shortlist stages, viewing agreements, reply dismissal, demo approval and request guards');
   }finally{
     if(browser)await browser.close();
     app.kill();fs.rmSync(tmp,{recursive:true,force:true});

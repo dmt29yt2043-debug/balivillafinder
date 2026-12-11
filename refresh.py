@@ -4,9 +4,11 @@ import json
 import secrets
 import sqlite3
 import threading
+import update_schedule
 
 from core import BALI, ingest, now, put, setting
 from inbox import PHONE, THREAD_URL, archive_read, historical
+from chat_viewings import reconcile_whatsapp
 
 MESSENGER_MANUAL = "Фоновая проверка охватывает только WhatsApp."
 
@@ -26,9 +28,12 @@ def summary(db, job=None):
             if plan["result"]:
                 out[plan["channel"]]=json.loads(plan["result"])
             else:
-                count=len(json.loads(plan["targets"]))
-                out[plan["channel"]]=dict(state="offline" if stale else "pending",total=count,
-                    detail="Время проверки истекло." if stale else f"Ожидаем результат проверки диалогов · {count}")
+                targets=json.loads(plan["targets"])
+                count=len(targets)
+                checked=db.execute("SELECT count(*) FROM browser_inbox_visits WHERE channel=? AND job=?",
+                    (plan["channel"],row["id"])).fetchone()[0]
+                out[plan["channel"]]=dict(state="offline" if stale else "pending",total=count,checked=checked,
+                    detail="Время проверки истекло." if stale else f"Проверено диалогов · {checked} из {count}")
         return out
     messenger=out["messenger"]
     if (messenger.get("state")=="offline" and not row["claimed"] and setting(db,"contact_transport")=="browser"
@@ -50,12 +55,72 @@ def summary(db, job=None):
 
 def finish(db,job,channel,result):
     if channel not in ("whatsapp","messenger"):raise ValueError("Неизвестный канал")
+    if channel=="whatsapp" and result.get("checked"):
+        reconcile_whatsapp(db)
     db.execute("UPDATE chat_refresh SET "+channel+"=? WHERE id=? AND "+channel+" NOT LIKE '%stopped%'",(json.dumps(result,ensure_ascii=False),job))
 
 def whatsapp_threads(db):
     return [row[0] for row in db.execute("""SELECT thread FROM messages WHERE channel='whatsapp'
         UNION SELECT thread FROM drafts WHERE channel='whatsapp' AND state='sent'
         INTERSECT SELECT thread FROM threads WHERE channel='whatsapp'""") if PHONE.fullmatch(row[0] or "")]
+
+def sync_archive_thread(app,phone,since,job=None):
+    """Import the Mac's copy without contacting WhatsApp or completing a Web check."""
+    clock=datetime.now(BALI)
+    key="wa_archive:"+phone
+    with app.db("work") as db:
+        if setting(db,"paused")=="1":return ""
+        db.execute("BEGIN IMMEDIATE")
+        run=setting(db,"run_id")
+        stamp=setting(db,key+":checked")
+        denied=setting(db,"wa_archive_unavailable_at")
+        if denied and clock-datetime.fromisoformat(denied)<timedelta(minutes=5):return stamp
+        attempt=setting(db,key+":attempt")
+        if attempt and clock-datetime.fromisoformat(attempt)<timedelta(seconds=30):return stamp
+        put(db,key+":attempt",clock.isoformat())
+        cursor=setting(db,key+":last_message")
+    start=datetime.fromisoformat(since)
+    if not start.tzinfo:start=start.replace(tzinfo=BALI)
+    if cursor:start=max(start,datetime.fromisoformat(cursor)-timedelta(minutes=10))
+    try:
+        batches,missing=archive_read([phone],start)
+    except (OSError,sqlite3.Error) as exc:
+        if isinstance(exc,PermissionError) or any(s in str(exc).lower() for s in ("denied","not permitted","unable to open")):
+            with app.db("work") as db:put(db,"wa_archive_unavailable_at",clock.isoformat())
+        return stamp
+    if phone in missing or phone not in batches:return stamp
+    with app.db("work") as db:
+        db.execute("BEGIN IMMEDIATE")
+        if setting(db,"paused")=="1" or setting(db,"run_id")!=run:return stamp
+        if not db.execute("SELECT 1 FROM threads WHERE channel='whatsapp' AND thread=?",(phone,)).fetchone():return stamp
+        for msg in batches[phone]:
+            mid=ingest(db,msg,history=historical(db,msg))
+            if mid and job:
+                db.execute("""INSERT OR IGNORE INTO browser_refresh_messages(job,message)
+                    SELECT id,? FROM chat_refresh WHERE id=?""",(mid,job))
+        if batches[phone]:
+            latest=max(msg["stamp"] for msg in batches[phone])
+            put(db,key+":last_message",max(latest,setting(db,key+":last_message")))
+        reconcile_whatsapp(db,phone,clock)
+        stamp=clock.isoformat(timespec="seconds")
+        put(db,key+":checked",stamp)
+        return stamp
+
+def sync_open_conversation(app,villa):
+    with app.db("work") as db:
+        routes=db.execute("""SELECT t.thread,min(a.stamp) FROM threads t JOIN (
+            SELECT channel,thread,stamp FROM messages WHERE direction IN ('in','out')
+            UNION ALL SELECT channel,thread,stamp FROM drafts WHERE state='sent'
+            ) a USING(channel,thread) WHERE t.villa=? AND t.channel='whatsapp' GROUP BY t.thread""",(villa,)).fetchall()
+        floor=setting(db,"fresh_search_from")
+    stamps=[sync_archive_thread(app,phone,max(since,floor)) for phone,since in routes if since and PHONE.fullmatch(phone)]
+    return max(stamps,default="")
+
+def sync_planned_whatsapp(app,job):
+    with app.db("work") as db:
+        plan=db.execute("SELECT targets FROM browser_inbox_plan WHERE job=? AND channel='whatsapp' AND result=''",(job,)).fetchone()
+    for phone,since in json.loads(plan[0] if plan else "{}").items():
+        sync_archive_thread(app,phone,since,job)
 
 def read_whatsapp(app,job):
     with app.db("work") as db:
@@ -88,14 +153,21 @@ def whatsapp_refresh(app,job):
                     else "Не удалось прочитать историю WhatsApp на Mac: "+str(exc)[:150])
             finish(db,job,"whatsapp",dict(state="error",detail=detail,webFallback=True))
 
-def begin(app,mode,user_requested=False):
+def begin(app,mode,user_requested=False,scheduled=False):
     dispatch=None
     with app.db(mode) as db:
         db.execute("BEGIN IMMEDIATE")
-        if setting(db,"paused")=="1":raise ValueError("Прогон остановлен")
+        use_browser=mode=="work" and user_requested and setting(db,"contact_transport")=="browser"
+        if not update_schedule.claim(db,"chats",scheduled):return {}
+        if setting(db,"paused")=="1" and not use_browser:
+            if scheduled:return {}
+            raise ValueError("Прогон остановлен")
+        if use_browser:
+            from outreach import recover_outbox
+            recover_outbox(db)
+            app.outbox_ready.set()
         latest=db.execute("SELECT id FROM chat_refresh ORDER BY rowid DESC LIMIT 1").fetchone()
         prev=summary(db,latest[0]) if latest else {}
-        use_browser=mode=="work" and user_requested and setting(db,"contact_transport")=="browser"
         if prev and any(prev.get(c,{}).get("state")=="pending" for c in ("whatsapp","messenger","telegram")):
             if not user_requested or prev["manual"]:return prev
         if mode=="work":put(db,"inbox_enabled","1")
@@ -109,8 +181,8 @@ def begin(app,mode,user_requested=False):
                 finish(db,job,ch,dict(state="done",checked=n,total=n,added=0,detail="Учебная история"))
         elif use_browser:
             from browser_inbox import make_plan,wake
-            run=setting(db,"run_id")
-            if make_plan(db,run,job):
+            run=setting(db,"run_id") or "inbox"
+            if make_plan(db,run,job,scheduled=scheduled):
                 chat=setting(db,"search_chat")
                 if chat:dispatch=(wake,(app,chat,run,job))
                 else:
@@ -129,6 +201,8 @@ def begin(app,mode,user_requested=False):
     return result
 
 def plan(db):
+    from service_limits import restriction
+    if restriction(db,"messenger"):return {}
     put(db,"extension_seen",now())
     r=db.execute("SELECT * FROM chat_refresh ORDER BY rowid DESC LIMIT 1").fetchone()
     if not r or datetime.now(BALI)-datetime.fromisoformat(r["started"])>timedelta(minutes=5):return {}

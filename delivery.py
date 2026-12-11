@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timedelta
 from pathlib import Path
+from service_limits import restriction
 
 from core import BALI, confirmed_by_receipt, change, connect, log, now, put, setting, uid
 
@@ -10,6 +11,7 @@ def enabled(db):
     return bool(limit and datetime.fromisoformat(limit)>datetime.now(BALI) and setting(db,"paused")!="1")
 
 def lease(db,channel,thread,manual_only=False):
+    if channel in ("whatsapp","messenger","telegram") and restriction(db,channel):return {}
     if setting(db,"paused")=="1" or setting(db,"contact_transport")=="browser":return {}
     waiting=db.execute("SELECT id FROM drafts WHERE channel=? AND thread=? AND state IN ('inflight','uncertain')",(channel,thread)).fetchone()
     if waiting:return {}

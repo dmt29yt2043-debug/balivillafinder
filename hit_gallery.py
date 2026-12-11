@@ -80,8 +80,9 @@ def cache(app,run,limit=None):
         except (OSError,ValueError,subprocess.SubprocessError) as exc:return str(exc)[:140]
         with app.db("work") as db:
             if not active(db):return "stopped"
-            stored=db.execute("UPDATE villa_photos SET bytes=?,mime=? WHERE villa=? AND slot=? AND url=? AND bytes IS NULL",
-                              (raw,image_type(raw),vid,slot,url)).rowcount
+            from gallery import photo_revision
+            stored=db.execute("UPDATE villa_photos SET bytes=?,mime=?,revision=? WHERE villa=? AND slot=? AND url=? AND bytes IS NULL",
+                              (raw,image_type(raw),photo_revision(raw),vid,slot,url)).rowcount
             if stored:
                 from photo_matches import signature
                 db.execute("INSERT OR REPLACE INTO photo_signatures VALUES(?,?,?)",(vid,slot,signature(raw)))

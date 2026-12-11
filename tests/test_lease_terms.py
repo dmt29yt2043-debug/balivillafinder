@@ -12,7 +12,7 @@ from app import App
 from core import BALI, add_villa, connect, setting
 from listing_maps import dimensions, save_capture
 from run_control import set_running
-from search_profile import rental_terms
+from search_profile import FIRST_POST, rental_terms
 
 
 class LeaseTerms(unittest.TestCase):
@@ -44,7 +44,7 @@ class LeaseTerms(unittest.TestCase):
                 cases=[("year","verify","Annual rent: 225,000,000","Уточнить пин",0),
                        ("mixed","new","Monthly or yearly rent","",0),
                        ("roof","excluded","One year rent price 235mill/year","Помесячная аренда не предложена",0),
-                       ("old","excluded","Yearly only","Не подходит дата или срок",9),
+                       ("old","excluded","Yearly only","Не подходит дата или срок",(today-FIRST_POST).days+1),
                        ("rejected","rejected","Yearly only","",0),
                        ("duplicate","excluded","Yearly only","Повтор",0)]
                 ids={}

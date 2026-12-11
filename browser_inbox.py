@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import sys
 
-from core import BALI, connect, ingest, setting, telegram_recipient
+from core import BALI, connect, ingest, now, setting, telegram_recipient
 from inbox import THREAD_URL, historical, contacts
-from refresh import finish as finish_channel
+from refresh import finish as finish_channel, sync_planned_whatsapp
 from search_dispatch import notify
+from service_limits import BROWSER_GUIDANCE, restrict, restriction
 
 
 def threads(db):
@@ -19,23 +20,37 @@ def threads(db):
            (r["channel"]=="telegram" and telegram_recipient(r["thread"]))}
 
 
-def make_plan(db,run,job):
+def make_plan(db,run,job,scheduled=False):
     # Freeze only conversations with a real message or a confirmed outgoing.
     rows=db.execute("""WITH activity AS (
         SELECT channel,thread,stamp FROM messages WHERE direction IN ('in','out')
-        UNION ALL SELECT channel,thread,stamp FROM drafts WHERE state='sent')
-        SELECT t.channel,t.thread,min(a.stamp) AS since,min(t.villa) AS villa
-        FROM threads t JOIN activity a USING(channel,thread)
-        GROUP BY t.channel,t.thread""")
+        UNION ALL SELECT channel,thread,stamp FROM drafts WHERE state IN ('sent','inflight','uncertain'))
+        SELECT t.channel,t.thread,min(a.stamp) AS since,min(t.villa) AS villa,c.stamp AS checked
+        FROM threads t JOIN activity a USING(channel,thread) LEFT JOIN browser_inbox_checked c USING(channel,thread)
+        JOIN villas v ON v.id=t.villa LEFT JOIN search_cards sc ON sc.villa=v.id
+        WHERE ?=0 OR (v.closed=0 AND coalesce(sc.review,'') NOT IN ('rejected','excluded','thinking')
+            AND NOT EXISTS (SELECT 1 FROM deferred_conversations d WHERE d.villa=v.id))
+        GROUP BY t.channel,t.thread""",(int(scheduled),))
     targets={"whatsapp":{},"messenger":{}}
     for row in rows:
         channel,thread=row["channel"],row["thread"]
         if not any(c["channel"]==channel and c["thread"]==thread for c in contacts(db,row["villa"])):continue
-        targets.setdefault(channel,{})[thread]=max(row["since"],setting(db,"fresh_search_from"))
+        since=max(row["since"],setting(db,"fresh_search_from"))
+        if row["checked"]:
+            overlap=datetime.fromisoformat(row["checked"])-timedelta(minutes=10)
+            since=max(since,overlap.astimezone(BALI).isoformat(timespec="seconds"))
+        unverified=db.execute("""SELECT min(d.stamp) FROM drafts d JOIN manual_replies r USING(id)
+            WHERE channel=? AND thread=? AND state IN ('inflight','uncertain') AND r.observed=''""",(channel,thread)).fetchone()[0]
+        if unverified:since=min(since,unverified)
+        targets.setdefault(channel,{})[thread]=since
     db.execute("UPDATE chat_refresh SET claimed='browser-batch' WHERE id=?",(job,))
     for channel,items in targets.items():
         db.execute("INSERT INTO browser_inbox_plan(job,run,channel,targets) VALUES(?,?,?,?)",(job,run,channel,json.dumps(items)))
-        if not items:
+        held=restriction(db,channel)
+        if held:
+            save_result(db,job,channel,dict(state="partial",checked=0,total=len(items),added=0,detail=held))
+            items.clear()
+        elif not items:
             save_result(db,job,channel,dict(state="done",checked=0,total=0,added=0))
     return any(targets.values())
 
@@ -55,31 +70,48 @@ def wake(app, chat, run, job):
     cmd=f'python3 -B browser_inbox.py {run} {job}'
     prompt=(f'Bali Villa Scout, кнопка «Обновить чаты». В villa-pipeline выполни {cmd} list. '
             'Только если active=true, открой указанные личные переписки во встроенном браузере в фоне. '
-            'Открой WhatsApp Web и Facebook Messenger параллельно в фоновых вкладках. '
+            'Открывай только каналы с выданными диалогами, в фоновых вкладках. '
+            + BROWSER_GUIDANCE +
             'Проверяй только выданные личные диалоги, каждый с его since. Если thread — оригинал объявления, '
             'открой только личную переписку с его автором, сверь историю исходящего по этой вилле. '
             'Для Telegram проверяй только указанный личный диалог. Сохраняй видимые новые входящие и фактически отправленные исходящие небольшими партиями '
+            'Сверяй также исходящие из verify_outgoing. Сохраняй только видимые отправленные сообщения. '
+            'Если мессенджер явно пометил именно это сообщение как неотправленное, выполни '
+            f'{cmd} rejected --channel КАНАЛ --thread АДРЕС --key ID. Если в проверенной личной истории, полностью загруженной от времени попытки до настоящего момента, точно нет ни этого исходящего, ни ожидающей отправки, ни эквивалентного запроса, используй missing вместо rejected. При неполной истории или сомнении оставь на сверке. '
+            'Панель сама продолжит очередь отдельными заданиями отправки. Передавай новые реплики '
             'как JSON [{thread,stamp,body,direction}], direction — in или out по видимому автору, stamp — видимое время с часовым поясом. '
-            f'Передай через stdin в {cmd} save. По завершении каждого канала выполни '
+            f'Передай через stdin в {cmd} save. После чтения и сохранения каждого фактически проверенного диалога выполни '
+            f'{cmd} checked --channel КАНАЛ --thread АДРЕС. list пропускает уже проверенные диалоги и возвращает их количество в already_checked. '
+            'При завершении канала включи их в общее число. По завершении каждого канала выполни '
             f'{cmd} finish --channel whatsapp|messenger|telegram --checked ЧИСЛО. '
             'Включай только реально проверенные диалоги. Если канал недоступен, передай также --reason с причиной '
             'и продолжай другие каналы. Ничего не отправляй.')
-    if notify(chat,prompt)!="queued":
-        with app.db("work") as db:
-            fail_plan(db,job,"Не удалось передать проверку во встроенный браузер.")
+    dispatched=notify(chat,prompt)
+    try:
+        sync_planned_whatsapp(app,job)
+    finally:
+        if dispatched!="queued":
+            with app.db("work") as db:
+                fail_plan(db,job,"Не удалось передать проверку во встроенный браузер.")
 
 
-def execute(db,run,job,action,items=(),checked=0,channel="",reason=""):
+def execute(db,run,job,action,items=(),checked=0,channel="",reason="",restricted=False,until="",thread="",key=""):
     db.execute("BEGIN IMMEDIATE")
     r=db.execute("SELECT * FROM chat_refresh WHERE id=?",(job,)).fetchone()
-    if not r or setting(db,"paused")!="0":return {"active":False}
+    if not r:return {"active":False}
     batch=r["claimed"]=="browser-batch"
+    if setting(db,"paused")!="0" and not (batch and run=="inbox"):return {"active":False}
     age=datetime.now(BALI)-datetime.fromisoformat(r["started"])
     if batch:
         if setting(db,"last_manual_refresh")!=job or age>=timedelta(minutes=60):return {"active":False}
         plans={p["channel"]:json.loads(p["targets"]) for p in db.execute(
             "SELECT channel,targets FROM browser_inbox_plan WHERE job=? AND run=? AND result=''",(job,run))}
         if not plans:return {"active":False}
+        if action=="list":
+            for ch in list(plans):
+                held=restriction(db,ch)
+                if held:
+                    save_result(db,job,ch,dict(state="partial",checked=0,total=len(plans.pop(ch)),added=0,detail=held))
         routes={t:ch for ch,group in plans.items() for t in group}
         since={t:stamp for group in plans.values() for t,stamp in group.items()}
     else:
@@ -89,16 +121,53 @@ def execute(db,run,job,action,items=(),checked=0,channel="",reason=""):
         routes=threads(db)
         since={t:db.execute("""SELECT min(d.stamp) FROM drafts d JOIN search_cards c ON c.villa=d.villa
             WHERE d.channel=? AND d.thread=? AND d.state='sent' AND c.review='contacted'""",(ch,t)).fetchone()[0] for t,ch in routes.items()}
-    if action=="list":return {"active":True,"since":since,"channels":routes}
+    if action=="list":
+        verified={}
+        if batch:
+            for ch,t in db.execute("SELECT channel,thread FROM browser_inbox_visits WHERE job=?",(job,)):
+                if routes.get(t)==ch:
+                    verified[ch]=verified.get(ch,0)+1
+                    del routes[t]
+                    since.pop(t,None)
+        unresolved=[dict(x) for x in db.execute("""SELECT d.id,d.channel,d.thread,d.body,d.stamp FROM drafts d
+            JOIN manual_replies r USING(id) JOIN browser_reply_dispatch p USING(id)
+            WHERE d.state='uncertain' AND r.observed=''""") if routes.get(x["thread"])==x["channel"]]
+        return {"active":True,"since":since,"channels":routes,"already_checked":verified,"verify_outgoing":unresolved}
+    if action in ("rejected","missing"):
+        if not batch or routes.get(thread)!=channel:raise ValueError("Диалог отсутствует в плане сверки")
+        row=db.execute("""SELECT d.villa FROM drafts d JOIN manual_replies r USING(id) JOIN browser_reply_dispatch p USING(id)
+            JOIN villas v ON v.id=d.villa LEFT JOIN search_cards c ON c.villa=d.villa
+            WHERE d.id=? AND d.thread=? AND d.channel=? AND d.state='uncertain' AND r.observed=''
+            AND d.stamp<=? AND v.closed=0 AND coalesce(c.review,'')!='rejected'""",(key,thread,channel,r["started"])).fetchone()
+        if not row:return {"requeued":False}
+        db.execute("UPDATE drafts SET state='queued' WHERE id=?",(key,))
+        db.execute("UPDATE manual_replies SET expires='',error='' WHERE id=?",(key,))
+        db.execute("UPDATE browser_reply_dispatch SET token='',next_attempt=? WHERE id=?",(now(),key))
+        return {"requeued":True}
+    if action=="checked":
+        if not batch or not thread or routes.get(thread)!=channel:raise ValueError("Диалог отсутствует в текущей проверке")
+        db.execute("INSERT OR IGNORE INTO browser_inbox_visits VALUES(?,?,?)",(job,channel,thread))
+        db.execute("""INSERT INTO browser_inbox_checked VALUES(?,?,?) ON CONFLICT(channel,thread)
+            DO UPDATE SET stamp=max(stamp,excluded.stamp)""",(channel,thread,now()))
+        return {"checked":True}
     if action=="finish":
         if batch and channel not in plans:raise ValueError("Выберите открытый канал проверки")
         total=len(plans[channel]) if batch else len(routes)
         if not 0<=checked<=total:raise ValueError("Проверьте число прочитанных диалогов")
+        if batch:
+            measured=db.execute("SELECT count(*) FROM browser_inbox_visits WHERE job=? AND channel=?",(job,channel)).fetchone()[0]
+            checked=max(checked,measured)
+        if restricted:restrict(db,channel or "messenger",reason,until)
         added=db.execute("""SELECT count(*) FROM browser_refresh_messages b JOIN messages m ON m.id=b.message
             WHERE b.job=? AND m.direction='in' AND (?='' OR m.channel=?)""",(job,channel,channel)).fetchone()[0]
         result=dict(state="done" if checked==total else "partial",checked=checked,total=total,added=added)
         if reason:result["detail"]=reason[:300]
-        if batch:save_result(db,job,channel,result)
+        if batch:
+            if checked==total and not reason:
+                db.executemany("""INSERT INTO browser_inbox_checked(channel,thread,stamp) VALUES(?,?,?)
+                    ON CONFLICT(channel,thread) DO UPDATE SET stamp=max(stamp,excluded.stamp)""",
+                    [(channel,t,r["started"]) for t in plans[channel]])
+            save_result(db,job,channel,result)
         else:finish_channel(db,job,"messenger",dict(result,channels=sorted(set(routes.values()))))
         return {"finished":True}
     if not isinstance(items,list):raise ValueError("Нужен массив сообщений")
@@ -124,8 +193,10 @@ def execute(db,run,job,action,items=(),checked=0,channel="",reason=""):
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run");parser.add_argument("job")
-    parser.add_argument("action",choices=("list","save","finish"));parser.add_argument("--checked",type=int,default=0)
+    parser.add_argument("action",choices=("list","save","checked","finish","rejected","missing"));parser.add_argument("--checked",type=int,default=0)
+    parser.add_argument("--thread",default="");parser.add_argument("--key",default="")
     parser.add_argument("--channel",choices=("whatsapp","messenger","telegram"),default="");parser.add_argument("--reason",default="")
+    parser.add_argument("--restricted",action="store_true");parser.add_argument("--until",default="")
     args=parser.parse_args()
     with connect(Path(__file__).resolve().parent/"var/work.sqlite") as db:
         print(json.dumps(execute(db,**vars(args),items=json.load(sys.stdin) if args.action=="save" else ()),ensure_ascii=False))

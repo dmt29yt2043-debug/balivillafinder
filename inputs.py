@@ -1,5 +1,4 @@
 """Read-only sources and explicit Google Sheets reconciliation."""
-from concurrent.futures import ThreadPoolExecutor
 import ipaddress
 import json
 import re
@@ -12,7 +11,8 @@ from html.parser import HTMLParser
 
 from core import BALI, add_villa, bind, clean_url, decide_listing, import_sheet, ingest, log, now, phone_key, setting, uid
 from gallery import image_url
-from telegram_sources import channel_handle, ordinary_channel, read_channel, cache_image
+from telegram_sources import (GroupPreviewRequired, WEB_PENDING, channel_handle, ordinary_channel,
+                              read_channel, read_group_posts, telegram_read)
 from search_profile import criteria, publication_allowed
 
 class Plain(HTMLParser):
@@ -176,7 +176,7 @@ def store_results(db,src,items):
         if setting(db,"search_version")!="2" and not matches_source(src["description"],item):
             db.execute("DELETE FROM source_villas WHERE source_url=? AND villa=?",(src["url"],uid("villa",url)))
             continue
-        vid=add_villa(db,dict(item,url=url,source_link=item.get("url"),source=src["title"],contact_mode=src["mode"],picked=url==src["url"]),True)
+        vid=add_villa(db,dict(item,url=url,source_link=item.get("url"),source=src["title"],intake_source_url=src["url"],contact_mode=src["mode"],picked=url==src["url"]),True)
         db.execute("INSERT OR IGNORE INTO source_villas VALUES(?,?)",(src["url"],vid))
 
 def due_sources(db):
@@ -186,11 +186,11 @@ def due_sources(db):
         (int(setting(db,"paused")=="1"),))]
     if setting(db,"search_version")=="2":
         finished=json.loads(setting(db,"progress_sources","{}"))
-        return [s for s in sources if (ordinary_channel(s["url"]) and s["url"] not in finished)
+        return [s for s in sources if (ordinary_channel(s["url"]) and s["url"] not in finished and s["error"]!=WEB_PENDING)
                 or (facebook_source(s["url"]) and urllib.parse.urlsplit(s["url"]).path.startswith("/marketplace"))]
     return sources
 
-def scan_channel(app,src,run_id):
+def scan_channel(app,src,run_id,*,numbers=None,reason="",recheck=False):
     import search_progress
     def current(db):
         return setting(db,"run_id")==run_id and setting(db,"paused")!="1" and not search_progress.terminal(db)
@@ -200,8 +200,20 @@ def scan_channel(app,src,run_id):
         if not current(db):return
         profile=criteria(db,for_run=True)
     title,scanned,items,error=src.get("title") or "@"+channel_handle(src["url"]),0,[],""
+    def fetch(url):return telegram_read(app,url)
     try:
-        title,scanned,items=read_channel(src["url"],profile,datetime.now(BALI).date(),active=active)
+        today=datetime.now(BALI).date()
+        if reason:error=reason[:250]
+        elif numbers is not None:scanned,items=read_group_posts(src["url"],numbers,profile,today,active,fetch=fetch)
+        else:title,scanned,items=read_channel(src["url"],profile,today,active=active,fetch=fetch)
+    except GroupPreviewRequired as exc:
+        with app.db("work") as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not current(db) or src["url"] in json.loads(setting(db,"progress_sources","{}")):return
+            if setting(db,"search_chat"):
+                db.execute("UPDATE sources SET title=?,error=?,requested=0 WHERE url=?",(str(exc),WEB_PENDING,src["url"]))
+                return
+        error="История группы доступна в Telegram Web. Для чтения подключи браузер панели."
     except (ValueError,OSError,LookupError) as exc:
         error=str(exc)[:250]
     with app.db("work") as db:
@@ -209,11 +221,17 @@ def scan_channel(app,src,run_id):
     for item in items:
         if item["url"] in known:continue
         if not active():return
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(cache_image,item["photos"]))
+        if error:break
+        for photo in item["photos"]:
+            try:telegram_read(app,photo["url"],photo=photo)
+            except ValueError as exc:
+                error=str(exc)[:250]
+                break
     with app.db("work") as db:
         db.execute("BEGIN IMMEDIATE")
-        if not current(db) or src["url"] in json.loads(setting(db,"progress_sources","{}")):return
+        if not current(db):return
+        finished=json.loads(setting(db,"progress_sources","{}"))
+        if src["url"] in finished and not (recheck and finished[src["url"]]):return
         if not db.execute("SELECT 1 FROM sources WHERE url=?",(src["url"],)).fetchone():return
         added=0
         for item in items:
@@ -222,11 +240,12 @@ def scan_channel(app,src,run_id):
                 db.execute("INSERT OR IGNORE INTO source_villas VALUES(?,?)",(src["url"],vid))
                 continue
             store_results(db,dict(src,title=title),[item])
-            added+=1
-        db.execute("INSERT OR REPLACE INTO channel_checks VALUES(?,?,?,?)",(src["url"],run_id,scanned,added))
-        db.execute("UPDATE sources SET last=?,error=?,requested=0,title=CASE WHEN ?='' THEN ? ELSE title END WHERE url=?",
-                   (now(),error,error,title,src["url"]))
+            added+=int(bool(db.execute("SELECT 1 FROM source_villas WHERE source_url=? AND villa=?",(src["url"],vid)).fetchone()))
+        if not error:db.execute("INSERT OR REPLACE INTO channel_checks VALUES(?,?,?,?)",(src["url"],run_id,scanned,added))
+        db.execute("UPDATE sources SET last=CASE WHEN ?='' THEN ? ELSE last END,error=?,requested=0,title=CASE WHEN ?='' THEN ? ELSE title END WHERE url=?",
+                   (error,now(),error,error,title,src["url"]))
         search_progress.finish_source(db,src,error)
+        return dict(scanned=scanned,added=added,error=error)
 
 
 def scan_sources(app):

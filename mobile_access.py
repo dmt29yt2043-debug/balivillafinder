@@ -2,14 +2,32 @@
 import hmac
 import re
 from urllib.parse import urlsplit
+from preview_sync import PHOTO
+
+WEB_APP_FILES = {
+    "/app.webmanifest": "application/manifest+json",
+    "/favicon.ico": "image/x-icon",
+    "/apple-touch-icon.png": "image/png",
+    "/scout-192.png": "image/png",
+    "/scout-512.png": "image/png",
+    "/scout-maskable-512.png": "image/png",
+}
+
+TOUCH_ICONS = {"/apple-touch-icon-precomposed.png": "apple-touch-icon.png"}
+for size in (120,152,167,180):
+    name=f"apple-touch-icon-{size}x{size}"
+    file="apple-touch-icon.png" if size==180 else name+".png"
+    for suffix in (".png","-precomposed.png"):
+        TOUCH_ICONS["/"+name+suffix]=file
+WEB_APP_FILES.update({path:"image/png" for path in TOUCH_ICONS})
 
 ASSETS = frozenset(("/", "/area.html", "/search-area.png", "/scout-logo.svg", "/scout-mark.svg",
                     "/scout-icon.svg", "/whatsapp.svg", "/app.js", "/inbox.js", "/area.js",
                     "/area-view.js", "/progress.js", "/screenshot.js", "/style.css", "/area.css",
                     "/progress.css", "/scout.css"))
-ACTIONS = frozenset(("start-run", "stop-run", "refresh-chats", "refresh-status", "search-criteria",
-                    "sources", "search-review", "favorite", "villa-status", "villa-detail", "villa-note",
-                    "suggest-reply", "manual-reply", "review-offer", "reject", "watch-offers",
+ACTIONS = frozenset(("start-run", "stop-run", "refresh-chats", "refresh-status", "update-schedule", "search-criteria",
+                    "sources", "search-review", "favorite", "villa-status", "villa-detail", "villa-note", "dismiss-reply",
+                    "suggest-reply", "compose-reply", "send-notes", "manual-reply", "review-offer", "reject", "watch-offers",
                     "request-viewing", "decision", "window", "travel", "propose", "resolve-pin",
                     "villa", "interest", "screenshot-import", "market-history", "attach", "export-chat"))
 
@@ -28,7 +46,7 @@ class MobileAccess:
         return headers.get("Host")==self.host and hmac.compare_digest(headers.get("X-Scout-Proxy","").encode(), self.key.encode())
 
     def readable(self,path,query):
-        if path in ASSETS:return True
+        if path in ASSETS or path in WEB_APP_FILES:return True
         if path in ("/api/state","/api/run-progress","/api/offers"):
             return query.get("mode",["work"])==["work"]
-        return bool(re.fullmatch(r"/(?:listing-maps/work/[a-f0-9]{24}|photos/work/[a-f0-9]{24}/\d+)",path))
+        return bool(PHOTO.fullmatch(path) or re.fullmatch(r"/(?:listing-maps/work/[a-f0-9]{24}|photos/work/[a-f0-9]{24}/\d+)",path))

@@ -15,6 +15,7 @@ from native import unpack
 from screenshots import parse_lines, save_review
 from services import Google, Telegram, assess, coordinator_reply, decision, reconcile_calendar, route_point, windows
 from delivery import enabled, lease, report
+from chat_viewings import reconcile_whatsapp
 
 CLOCK=datetime(2026,12,3,16,0,tzinfo=BALI)
 TIME="2026-12-04T10:00+08:00"
@@ -163,6 +164,83 @@ class Pipeline(unittest.TestCase):
         self.assertEqual(decision(self.db,p,"approve",g,CLOCK),"recorded")
         self.assertEqual(len(g.events),1)
         self.assertEqual(self.db.execute("SELECT count(*) FROM drafts WHERE purpose='Подтверждение'").fetchone()[0],1)
+
+    def test_whatsapp_refresh_recovers_owner_agreement_after_pending(self):
+        self.msg("Can we visit tomorrow?", "out")
+        self.msg("What time tomorrow?")
+        self.msg("Can we do at 9.15?", "out")
+        self.msg("9:15 tomorrow works for you. I'll pass that time to the owner for confirmation.")
+        reconcile_whatsapp(self.db, clock=CLOCK)
+        self.assertIsNone(self.db.execute("SELECT id FROM proposals WHERE state='confirmed'").fetchone())
+        self.msg("The owner has confirmed the villa can be viewed Friday 4 December at 09:15 am.")
+        reconcile_whatsapp(self.db, clock=CLOCK)
+        reconcile_whatsapp(self.db, clock=CLOCK)
+        p = self.db.execute("SELECT * FROM proposals WHERE state='confirmed'").fetchall()
+        self.assertEqual([r["start"] for r in p], ["2026-12-04T09:15+08:00"])
+        self.assertEqual(self.villa()["visit"], "confirmed")
+        g = Calendar()
+        reconcile_calendar(self.db, g, CLOCK)
+        reconcile_calendar(self.db, g, CLOCK)
+        self.assertEqual(list(g.events), ["b"+p[0]["id"]])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM drafts WHERE purpose='Подтверждение'").fetchone()[0], 0)
+
+    def test_chat_confirmation_after_introductions_and_later_cancellation(self):
+        self.msg("Can we schedule a viewing tomorrow?", "out")
+        self.msg("We can arrange the visit anytime after 11am")
+        self.msg("lets schedule at 11? tommorow", "out")
+        self.msg("What is your name?")
+        self.msg("Maxim. And you?", "out")
+        self.msg("Indah. OK Maxim, see you tommorow at 11am")
+        reconcile_whatsapp(self.db, self.thread, CLOCK)
+        self.assertEqual(self.db.execute("SELECT start FROM proposals WHERE state='confirmed'").fetchone()[0], "2026-12-04T11:00+08:00")
+        self.msg("The viewing is cancelled.")
+        reconcile_whatsapp(self.db, self.thread, CLOCK)
+        self.assertIsNone(self.db.execute("SELECT id FROM proposals WHERE state='confirmed'").fetchone())
+
+    def test_open_ended_viewing_and_unrelated_agreement(self):
+        self.msg("Could we come by for a viewing tomorrow after 11?", "out")
+        self.msg("Yes see you")
+        self.msg("Can we check in tomorrow at 4 pm?", "out")
+        self.msg("Confirmed.")
+        reconcile_whatsapp(self.db, clock=CLOCK)
+        self.assertIsNone(self.db.execute("SELECT id FROM proposals WHERE state='confirmed'").fetchone())
+
+    def test_confirm_arrival_window_from_same_chat_without_duplicate_event(self):
+        start,end="2026-12-04T13:00+08:00","2026-12-04T13:30+08:00"
+        pid=proposal(self.db,self.v,start,PIN,channel="whatsapp",thread=self.thread)
+        self.db.execute("UPDATE proposals SET state='reserved',pin='' WHERE id=?",(pid,))
+        self.db.execute("INSERT INTO visit_arrival_windows VALUES(?,?)",(pid,end))
+        self.msg("You can come tomorrow for viewing around 11-3pm")
+        self.msg("I will come tommorow at 1-1.30. please send the confirmation and exact link","out")
+        self.msg("Noted sir🙏🏻")
+        self.msg(PIN)
+        reconcile_whatsapp(self.db,self.thread,CLOCK)
+        self.assertEqual(self.db.execute("SELECT state FROM proposals WHERE id=?",(pid,)).fetchone()[0],"reserved")
+        self.msg("Mr. Andre will meet you tomorrow and accompany you during the villa viewing🙏🏻")
+        for _ in range(2):
+            reconcile_whatsapp(self.db,self.thread,CLOCK)
+        rows=self.db.execute("""SELECT p.id,p.state,p.pin,p.start,w.end FROM proposals p
+            LEFT JOIN visit_arrival_windows w ON w.proposal=p.id""").fetchall()
+        self.assertEqual([tuple(r) for r in rows],[(pid,"confirmed",PIN,start,end)])
+        self.assertEqual(self.db.execute("SELECT start FROM agreed_viewing_times WHERE villa=?",(self.v,)).fetchone()[0],start)
+        self.msg("The viewing is cancelled.")
+        reconcile_whatsapp(self.db,self.thread,CLOCK)
+        self.assertIsNone(self.db.execute("SELECT villa FROM agreed_viewing_times").fetchone())
+
+    def test_agreed_time_from_personal_chats_moves_card_only_after_acceptance(self):
+        from inbox import villa_status
+        for channel,thread in [('telegram','https://t.me/listing_author'),('messenger','https://www.facebook.com/messages/t/321/')]:
+            vid=add_villa(self.db,{'title':channel,'url':thread})
+            bind(self.db,channel,thread,vid)
+            def turn(direction,body,minute):
+                ingest(self.db,dict(channel=channel,thread=thread,villa=vid,direction=direction,
+                    stamp=f'2099-01-05T10:{minute:02}+08:00',body=body),history=True)
+            turn('out','Можем приехать на просмотр завтра в 11:30?',0)
+            self.assertIsNone(villa_status(self.db,vid)['agreed_start'])
+            turn('in','Да, договорились!',1)
+            self.assertEqual(villa_status(self.db,vid)['agreed_start'],'2099-01-06T11:30+08:00')
+            turn('in','Просмотр отменён.',2)
+            self.assertIsNone(villa_status(self.db,vid)['agreed_start'])
     def test_double_booking(self):
         p=self.prop();decision(self.db,p,"approve",clock=CLOCK)
         other=add_villa(self.db,dict(title="Second"))

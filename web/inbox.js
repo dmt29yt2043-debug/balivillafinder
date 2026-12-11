@@ -1,11 +1,12 @@
 "use strict";
 
 const channelName={whatsapp:"WhatsApp",messenger:"Facebook Messenger",telegram:"Telegram"};
-const replyState={login_wait:"Ожидает входа в WhatsApp Web",queued:"В очереди · ожидает отправки",armed:"В очереди на отправку",inflight:"Проверяем отправку",sent:"Отправлено",uncertain:"Отправка не подтверждена. Проверь чат",expired:"Отправка не подтверждена вовремя",superseded:"Снято с отправки",failed:"Не отправлено"};
+const replyState={composing:"Готовим ответ агенту",login_wait:"Ожидает входа в WhatsApp Web",queued:"В очереди · ожидает отправки",armed:"В очереди на отправку",inflight:"Проверяем отправку",sent:"Отправлено",uncertain:"Сверяем исходящее с перепиской",expired:"Отправка остановилась до открытия чата",superseded:"Снято с отправки",failed:"Не отправлено"};
 function directChatUrl({channel,thread}){
   if(channel==="whatsapp"&&/^\d{7,15}$/.test(thread))return "whatsapp://send?phone="+thread;
   if(channel==="messenger"&&/^https:\/\/(?:www\.)?(?:facebook\.com\/messages|messenger\.com)\/(?:e2ee\/)?t\/[\w.-]+\/?$/.test(thread))return thread;
   if(channel==="telegram"&&/^https:\/\/t\.me\/[a-z][a-z0-9_]{4,31}$/.test(thread))return thread;
+  if(channel==="telegram"&&/^https:\/\/web\.telegram\.org\/[ak]\/#\d+$/.test(thread))return thread;
   return "";
 }
 function villaChatLinks(villa,data){
@@ -20,16 +21,44 @@ function villaChatLinks(villa,data){
   }
   return [...chats];
 }
+function duplicateNotice(v){
+  const photos=v.photo_matches||{}, texts=new Set(v.description_matches||[]);
+  const related=[...new Set([...Object.keys(photos),...texts])].map(id=>{
+    const villa=s.villas.find(other=>other.id===id);
+    return villa?{villa,count:photos[id]||0,card:s.search_cards.find(c=>c.villa===id)}:null;
+  }).filter(Boolean).sort((a,b)=>Number(b.villa.opened)-Number(a.villa.opened)||b.count-a.count);
+  const originals=new Set([...(v.original_aliases||[]),...(v.hithouse||[]).map(h=>h.original)]);
+  originals.delete(v.url);
+  originals.delete("");
+  if(!related.length&&!originals.size)return null;
+  const notice=el("details",{class:"duplicate-notice"},
+    el("summary",{},related.length?"Возможный дубликат":"Есть повторная публикация"));
+  for(const {villa,count,card} of related){
+    const stage=reviewStage(card);
+    const history=stage==="rejected"?"Уже отклонена":villa.favorite?"В избранном":
+      card?.review==="thinking"||card?.deferred?"Отложена в «Подумать»":
+      stage==="contacted"?"Уже в переписке":villa.opened?"Уже открывали":null;
+    notice.append(el("p",{},btn(villa.title,()=>openVilla(villa),"villa-heading"),
+      el("small",{},[count>1?"Совпали несколько фотографий":count?"Совпала одна фотография":null,
+        texts.has(villa.id)?"Совпал текст объявления":null,history].filter(Boolean).join(" · "))));
+  }
+  for(const url of originals)notice.append(el("p",{},link(url,"Другая публикация этой виллы")));
+  return notice;
+}
 function villaTile(v,...children){
-  const card=box("article-card card",...children);
+  const card=box("article-card card",...children,duplicateNotice(v));
   card.onclick=e=>{if(!e.target.closest("a,button,input,select,textarea,label,summary"))openVilla(v)};
   return card;
 }
-async function openVilla(v,prepared=null,startPhoto=0){
+async function openVilla(v,prepared=null,startPhoto=0,openChat=tab==="Подбор"&&["contacted","agreed"].includes(reviewFilter),event=null){
   const selectedMode=mode;
+  const compact=Boolean(s.compact);
   const call=(cmd,data={})=>req("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({mode:selectedMode,action:cmd,data:{villa:v.id,...data}})});
   const dlg=el("dialog",{class:"inbox-dialog","aria-label":"Карточка виллы"});
   const hint=el("p",{role:"status"}),history=box("message-list");
+  const chatStatus=el("small",{class:"sub",role:"status"},"Загружаем переписку…");
+  const chatHeading=box("conversation-heading");
+  const scrollToChat=()=>chatHeading.scrollIntoView({block:"start"});
   const chatLinks=box("conversation-links");
   const chatNumber=el("span",{class:"conversation-number",hidden:""});
   const locationLine=el("p",{});
@@ -43,6 +72,7 @@ async function openVilla(v,prepared=null,startPhoto=0){
   const restoreHistory=link("https://www.facebook.com/messages/","Открыть Messenger для восстановления");
   restoreHistory.hidden=true;
   const contactBanner=box("contact-status",contactLine,contactDetail,restoreHistory);
+  contactBanner.hidden=true;
   contactBanner.setAttribute("aria-live","polite");
   let shownPin=null;
   function displayMap(messages){
@@ -98,9 +128,16 @@ async function openVilla(v,prepared=null,startPhoto=0){
   const unsuitableStep="Вручную · "+states.unsuitable;
   const statuses=["available","unknown","unavailable","rented","unsuitable"];
   const status=el("select",{"aria-label":card?"Доступность виллы":"Статус виллы"},statuses.map(k=>el("option",{value:k},k==="unsuitable"?"Не подходит":states[k])));
+  const visitAction=el("option",{});status.append(visitAction);
+  const visitBadge=flag("Просмотр согласован","green");
   const availabilityBadge=el("span",{},status);
   const statusHint=el("span",{class:"sub",role:"status"});
   function paintAvailability(){
+    visitBadge.hidden=!agreedViewing(v);
+    visitAction.hidden=Boolean(v.closed||(!v.manual_viewing&&agreedViewing(v)));
+    visitAction.disabled=visitAction.hidden;
+    visitAction.value=v.manual_viewing?"clear_viewing_agreement":"viewing_agreed";
+    visitAction.textContent=v.manual_viewing?"Снять отметку о просмотре":"Просмотр согласован";
     status.value=isRented(v)?"rented":v.next_step===unsuitableStep?"unsuitable":v.available||"unknown";
     availabilityBadge.className="flag availability availability-control "+(status.value==="rented"?"unavailable":status.value);
   }
@@ -109,47 +146,94 @@ async function openVilla(v,prepared=null,startPhoto=0){
     const selected=status.value;
     status.disabled=true;
     try{
-      await call("villa-status",{status:selected});
-      if(selected!=="unsuitable"||!card)v.available=selected==="rented"?"unavailable":selected;
-      v.next_step=selected==="rented"?states.rented:selected==="unsuitable"?unsuitableStep:"";
+      Object.assign(v,await call("villa-status",{status:selected}));
       statusHint.textContent="Статус сохранён";
       await load();await reload();
     }
     catch(e){statusHint.textContent=e.message}finally{paintAvailability();status.disabled=false}
   };
   const routes=el("select",{"aria-label":"Куда отправить ответ"}),input=el("textarea",{"aria-label":"Текст ответа",placeholder:"Напиши ответ агенту",maxlength:"4000"});
-  const send=el("button",{class:"primary"},"Отправить"),compose=el("form",{},el("label",{},"Куда отправить",routes),input,send);
+  const send=el("button",{class:"primary",disabled:true},"Отправить"),compose=el("form",{},el("label",{},"Куда отправить",routes),input,send);
+  const notes=el("textarea",{"aria-label":"Мои мысли",placeholder:"Например: поблагодари за фото и спроси, тихо ли в спальне по утрам.",maxlength:"4000",rows:"3"});
+  const notesStatus=el("small",{class:"sub",role:"status"});
+  const prepare=btn("Отправить",prepareReply,"primary");
+  const notesPanel=box("reply-notes",notes,prepare,notesStatus);
+  const directTab=btn("Написать ответ",()=>switchEditor(false));
+  const notesTab=btn("Взять мысли и ответить",()=>switchEditor(true));
+  const editors=box("reply-modes",directTab,notesTab);
+  editors.setAttribute("role","group");editors.setAttribute("aria-label","Способ подготовки ответа");
+  compose.insertBefore(editors,input);compose.insertBefore(notesPanel,input);
+  let notesMode=false,preparing=false;
   const openWA=btn("Открыть черновик в WhatsApp",async()=>{
     if(!input.value.trim()){hint.textContent="Сначала введи текст ответа";return}
     try{await call("open-wa-draft",{thread:JSON.parse(routes.value).thread,body:input.value});hint.textContent="Черновик открыт в WhatsApp. Нажми отправку в чате."}catch(e){hint.textContent=e.message}
   });
   openWA.type="button";compose.append(openWA);
-  const showFallback=()=>openWA.hidden=s.contact_transport==="browser"||selectedMode!=="work"||!routes.value||JSON.parse(routes.value).channel!=="whatsapp";
+  const showFallback=()=>openWA.hidden=notesMode||s.remote||s.contact_transport==="browser"||selectedMode!=="work"||!routes.value||JSON.parse(routes.value).channel!=="whatsapp";
   showFallback();
-  let nonce="",pending=false,last="",knownRoutes="",knownChatLinks="";
+  let pending=false,last="",knownRoutes="",knownChatLinks="";
   let detailData,fieldKey="",suggestionKey="";
   const draftKey=()=>routes.value?"villa-reply:"+JSON.stringify([selectedMode,v.id,routes.value]):"";
-  const suggestionHint=el("small",{class:"sub",role:"status"});
+  const suggestionHint=el("div",{class:"reply-suggestion",role:"status"});
   compose.insertBefore(suggestionHint,input);
+  function switchEditor(useNotes){
+    notesMode=useNotes;
+    directTab.setAttribute("aria-pressed",String(!useNotes));notesTab.setAttribute("aria-pressed",String(useNotes));
+    notesPanel.hidden=!useNotes;input.hidden=useNotes;send.hidden=useNotes;suggestionHint.hidden=useNotes;showFallback();
+    prepare.disabled=preparing||!routes.value||!notes.value.trim();
+  }
+  switchEditor(false);
+  notes.oninput=()=>{
+    notesStatus.textContent="";
+    if(fieldKey)localStorage.setItem(fieldKey+":notes",notes.value);
+    prepare.disabled=preparing||!routes.value||!notes.value.trim();
+  };
+  async function prepareReply(){
+    if(preparing||!notesMode||!routes.value||!notes.value.trim())return;
+    const key=draftKey(),source=notes.value.trim(),route=JSON.parse(routes.value);
+    const saved=JSON.parse(localStorage.getItem(key+":submission")||"null");
+    const id=saved?.notes===source?saved.nonce:crypto.randomUUID();
+    localStorage.setItem(key+":submission",JSON.stringify({notes:source,nonce:id}));
+    preparing=true;prepare.disabled=true;notes.readOnly=true;routes.disabled=true;
+    notesStatus.textContent="Сохраняем задание…";
+    try{
+      const accepted=await call("send-notes",{...route,notes:source,nonce:id});
+      if(accepted.state==="failed"||accepted.state==="superseded")throw Error("Предыдущая попытка завершилась. Подробности в переписке.");
+      if(localStorage.getItem(key+":notes")?.trim()===source)localStorage.removeItem(key+":notes");
+      localStorage.removeItem(key+":submission");
+      if(key===draftKey()){notes.value="";notesStatus.textContent="Принято. Подготовим и отправим ответ в этот чат."}
+      if(dlg.open)await reload();
+    }catch(err){notesStatus.textContent=err.message}
+    finally{preparing=false;notes.readOnly=false;routes.disabled=false;prepare.disabled=!routes.value||!notes.value.trim()}
+
+  }
   async function updateSuggestion(){
     if(!detailData||pending)return;
     const key=draftKey(),route=routes.value?JSON.parse(routes.value):null;
     const changed=fieldKey!==key;
-    if(changed){fieldKey=key;input.value=key?localStorage.getItem(key)||"":"";suggestionKey="";suggestionHint.textContent=""}
+    if(changed){
+      fieldKey=key;input.value=key?localStorage.getItem(key)||"":"";
+      notes.value=key?localStorage.getItem(key+":notes")||"":"";notesStatus.textContent="";
+      prepare.disabled=preparing||!key||!notes.value.trim();suggestionKey="";suggestionHint.textContent="";
+    }
     if(!route||localStorage.getItem(key))return;
     const same=m=>m.channel===route.channel&&m.thread===route.thread;
     const latest=detailData.messages.filter(m=>same(m)&&m.villa===v.id&&["in","out"].includes(m.direction)).at(-1);
-    const submitted=latest&&detailData.replies.some(r=>same(r)&&Date.parse(r.stamp)>=Date.parse(latest.stamp)&&!["draft","superseded"].includes(r.state));
+    const submitted=latest&&detailData.replies.some(r=>same(r)&&!r.observed&&Date.parse(r.stamp)>=Date.parse(latest.stamp)&&!["draft","superseded"].includes(r.state));
     if(!latest||latest.direction!=="in"||submitted){suggestionKey="";input.value="";suggestionHint.textContent="";return}
     const version=JSON.stringify([key,latest.id,latest.revision]);
-    if(localStorage.getItem(key+":dismissed")===version)return;
     if(suggestionKey===version)return;
     suggestionKey=version;input.value="";suggestionHint.textContent="Готовим вариант ответа…";
     try{
       const answer=await call("suggest-reply",route);
-      if(!dlg.open||pending||version!==suggestionKey||localStorage.getItem(key)||localStorage.getItem(key+":dismissed")===version)return;
-      input.value=answer.id===latest.id&&answer.revision===latest.revision?answer.body:"";
-      suggestionHint.textContent=input.value?"Вариант ответа · можно изменить":"";
+      if(!dlg.open||pending||version!==suggestionKey||localStorage.getItem(key))return;
+      suggestionHint.replaceChildren();
+      if(answer.id===latest.id&&answer.revision===latest.revision&&answer.body){
+        suggestionHint.append(el("strong",{},"Предложенный ответ"),el("p",{class:"message-text"},answer.body),btn("Вставить предложенный ответ",()=>{
+          if(input.value.trim())return;
+          input.value=answer.body;input.dispatchEvent(new Event("input"));input.focus();
+        }));
+      }
     }catch{
       if(version===suggestionKey){suggestionKey="";suggestionHint.textContent="Не удалось подготовить вариант ответа."}
     }
@@ -160,9 +244,6 @@ async function openVilla(v,prepared=null,startPhoto=0){
     catch(e){hint.textContent=e.message}finally{retry.disabled=false}
   });
   retry.hidden=true;
-  const replyQuote=el("p",{class:"agent-reply"});
-  const sentBody=el("p",{class:"villa-description"});
-  const sentDetails=el("details",{},el("summary",{},"Сообщение агенту"),sentBody);
   const stageBadge=card?flag(reviewLabels[reviewStage(card)],"catalog-"+reviewStage(card)):null;
   const restoreCard=card?restoreButton(v,closeCard,error=>{hint.textContent=error}):null;
   if(restoreCard)restoreCard.hidden=card.review!=="rejected";
@@ -193,33 +274,79 @@ async function openVilla(v,prepared=null,startPhoto=0){
     if(think)choices.append(think);
     choices.hidden=!choices.childElementCount;
   }
-  const reload=async()=>{
-    const data=await call("villa-detail");if(!dlg.open)return;
+  let refreshing=null;
+  const reload=()=>{
+    if(!refreshing)refreshing=refreshDetail().finally(()=>{refreshing=null});
+    return refreshing;
+  };
+  function showMessages(messages,replies,complete){
+    const entries=messages.map(m=>({stamp:m.stamp,body:m.body,out:m.direction==="out",label:(m.direction==="out"?"Я":m.direction==="in"?"Агент":"Автор не определён")+" · "+channelName[m.channel]+(!m.villa?" · Общий чат, вилла уточняется":"")}));
+    for(const r of replies.filter(r=>!r.observed)){
+      const error=r.state==="expired"?"":contactFailureDetail(r)||r.error;
+      const deadline=r.state==="queued"&&r.expires?" до "+day(r.expires)+" Бали":"";
+      entries.push({stamp:r.stamp,body:r.body,out:true,failed:["failed","expired"].includes(r.state),
+        cancel:r.cancel_reply?r.id:null,retry:r.retry_reply&&!s.paused?r.id:null,
+        label:channelName[r.channel]+" · "+(replyState[r.state]||r.state)+deadline+(error?" · "+error:"")});
+    }
+    entries.sort((a,b)=>Date.parse(a.stamp)-Date.parse(b.stamp));
+    if(!complete&&!entries.length)return;
+    const fingerprint=JSON.stringify(entries);if(fingerprint===last)return;
+    const follow=!last||history.scrollHeight-history.scrollTop-history.clientHeight<45;last=fingerprint;
+    history.replaceChildren(...entries.map(m=>{
+      const bubble=box("bubble "+(m.out?"out":"in")+(m.failed?" delivery-failed":""),el("small",{},m.label+" · "+day(m.stamp)+" Бали"),el("p",{class:"message-text"},messageText(m.body)));
+      if(m.retry||m.cancel){
+        const button=btn(m.retry?"Повторить отправку":"Снять с отправки",async()=>{
+          button.disabled=true;
+          try{await call("manual-reply",m.retry?{retry:m.retry}:{cancel:m.cancel});await reload()}
+          catch(err){hint.textContent=err.message}finally{button.disabled=false}
+        });
+        bubble.append(button);
+      }
+      return bubble;
+    }));
+    if(!entries.length)history.append(empty("Пока нет сохранённых сообщений по этой вилле."));
+    if(follow)history.scrollTop=history.scrollHeight;
+  }
+  async function refreshDetail(){
+    const data=await call("villa-detail",{opened:!v.opened,listing:compact&&!detailData});if(!dlg.open)return;
+    v.opened=true;
+    showMessages(data.messages,data.replies,true);
+    const check=data.web_checked&&(!data.archive_checked||data.web_checked>=data.archive_checked)
+      ? ["WhatsApp Web",data.web_checked] : data.archive_checked ? ["WhatsApp на Mac",data.archive_checked] : null;
+    const hasWhatsApp=data.routes.some(r=>r.channel==="whatsapp");
+    chatStatus.textContent=check?check[0]+" · последняя проверка "+day(check[1])+" Бали":
+      hasWhatsApp&&s.refresh?.whatsapp?.state==="pending"?"Ожидаем проверку диалога в WhatsApp Web.":
+      hasWhatsApp?"Здесь сохранённая история. Для сверки с WhatsApp Web нажмите «Обновить чаты».":"";
     detailData=data;
+    if(data.listing){
+      for(const [index,source] of data.listing.photo_sources.entries()){
+        if(v.photos[index])v.photos[index].source=source;
+      }
+      showListing(data.listing);
+    }
     if(data.available&&!status.disabled&&document.activeElement!==status){
       v.available=data.available;
       v.next_step=data.next_step??v.next_step;
+      v.visit=data.visit;v.agreed_start=data.agreed_start;v.manual_viewing=data.manual_viewing;v.closed=data.closed??v.closed;
       paintAvailability();
     }
     displayMap(data.messages);
     inquiry.hidden=!data.inquiry_preview;inquiryText.textContent=data.inquiry_preview||"";
     const currentReview=data.review??card?.review;
     if(stageBadge){
-      const stage=reviewStage({...card,review:currentReview},data.contact);
+      const stage=reviewStage({...card,review:currentReview},data.contact,v);
       stageBadge.textContent=reviewLabels[stage];
       stageBadge.className="flag catalog-"+stage;
       restoreCard.hidden=currentReview!=="rejected";
       paintReviewActions(currentReview);
     }
     if(contacted){
-      contactBanner.hidden=currentReview!=="contacted";
+      contactBanner.hidden=currentReview!=="contacted"||!["failed","expired","uncertain","login_wait"].includes(data.contact?.state);
       contactLine.textContent=contactStatus(data.contact);
       const restore=needsMessengerHistory(data.contact);
       contactDetail.textContent=contactFailureDetail(data.contact)+(restore&&data.retry_inquiry?" После восстановления нажми «Повторить отправку».":"");
       contactDetail.hidden=!contactDetail.textContent;
       restoreHistory.hidden=!restore;
-      replyQuote.textContent=data.contact?.reply?(data.contact.last_direction==="out"?"Вы · "+data.contact.last_body:data.contact.reply):"";replyQuote.hidden=!replyQuote.textContent;
-      sentBody.textContent=data.contact?.body||"";sentDetails.hidden=data.contact?.state!=="sent";
       retry.hidden=currentReview!=="contacted"||!data.retry_inquiry||s.paused;
       retry.value=data.retry_inquiry||"";
     }
@@ -256,27 +383,29 @@ async function openVilla(v,prepared=null,startPhoto=0){
       if(!data.routes.length)hint.textContent="Личный контакт автора пока неизвестен.";
     }
     updateSuggestion();
-    const entries=data.messages.map(m=>({stamp:m.stamp,body:m.body,out:m.direction==="out",label:(m.direction==="out"?"Я":m.direction==="in"?"Агент":"Автор не определён")+" · "+channelName[m.channel]+(!m.villa?" · Общий чат, вилла уточняется":"")}));
-    for(const r of data.replies.filter(r=>!r.observed)){
-      const error=contactFailureDetail(r)||r.error;
-      entries.push({stamp:r.stamp,body:r.body,out:true,label:channelName[r.channel]+" · "+(replyState[r.state]||r.state)+(error?" · "+error:"")});
-    }
-    entries.sort((a,b)=>Date.parse(a.stamp)-Date.parse(b.stamp));
-    const fingerprint=JSON.stringify(entries);if(fingerprint===last)return;
-    const follow=!last||history.scrollHeight-history.scrollTop-history.clientHeight<45;last=fingerprint;
-    history.replaceChildren(...entries.map(m=>box("bubble "+(m.out?"out":"in"),el("small",{},m.label+" · "+day(m.stamp)+" Бали"),el("p",{},m.body))));
-    if(!entries.length)history.append(empty("Пока нет сохранённых сообщений по этой вилле."));
-    if(follow)history.scrollTop=history.scrollHeight;
+  }
+  input.oninput=()=>{
+    if(fieldKey)localStorage.setItem(fieldKey,input.value);
+    suggestionKey="";suggestionHint.replaceChildren();
+    if(!input.value)updateSuggestion();
   };
-  input.oninput=()=>{if(!pending)nonce="";if(fieldKey){
-    localStorage.setItem(fieldKey,input.value);
-    if(!input.value&&suggestionKey)localStorage.setItem(fieldKey+":dismissed",suggestionKey);
-  }suggestionHint.textContent=""};
-  routes.onchange=()=>{nonce="";send.disabled=pending||!routes.value;showFallback();updateSuggestion()};
+  routes.onchange=()=>{send.disabled=pending||!routes.value;showFallback();updateSuggestion()};
   compose.onsubmit=async e=>{
-    e.preventDefault();if(pending||!routes.value||!input.value.trim())return;
-    pending=true;send.disabled=true;input.readOnly=true;routes.disabled=true;nonce=nonce||crypto.randomUUID();
-    try{await call("manual-reply",{...JSON.parse(routes.value),body:input.value,nonce});localStorage.removeItem(fieldKey);input.value="";suggestionHint.textContent="";nonce="";hint.textContent=selectedMode==="demo"?"Ответ добавлен в учебный диалог":"Ответ в очереди. Результат появится в переписке.";window.postMessage({type:"villa-panel-wake"} ,location.origin);await reload();await load()}
+    e.preventDefault();if(notesMode){await prepareReply();return}if(pending||!routes.value||!input.value.trim())return;
+    const key=draftKey(),body=input.value,previous=JSON.parse(localStorage.getItem(key+":send")||"null");
+    const nonce=previous?.body===body?previous.nonce:crypto.randomUUID();
+    localStorage.setItem(key+":send",JSON.stringify({body,nonce}));
+    pending=true;send.disabled=true;input.readOnly=true;routes.disabled=true;
+    try{
+      const accepted=await call("manual-reply",{...JSON.parse(routes.value),body,nonce});
+      if(["expired","failed","uncertain","superseded"].includes(accepted.state)){
+        hint.textContent=replyState[accepted.state];await reload();return;
+      }
+      localStorage.removeItem(key+":send");localStorage.removeItem(key);
+      input.value="";suggestionHint.textContent="";
+      hint.textContent=selectedMode==="demo"?"Ответ добавлен в учебный диалог":accepted.state==="sent"?"Ответ отправлен.":"Ответ в очереди. Результат появится в переписке.";
+      window.postMessage({type:"villa-panel-wake"},location.origin);await reload();await load();
+    }
     catch(err){hint.textContent=err.message}finally{pending=false;send.disabled=!routes.value;input.readOnly=false;routes.disabled=false}
   };
   dismissDialogOnBackground(dlg,closeCard);
@@ -286,8 +415,16 @@ async function openVilla(v,prepared=null,startPhoto=0){
   const heading=box("villa-heading-info",el("h2",{},v.title),
     el("p",{class:"villa-heading-meta"},v.area||"Район не указан"," · ",el("strong",{},headlineRate)));
   dlg.append(box("dialog-close-strip card-dialog-header",heading,btn("Закрыть",closeCard)));
-  dlg.append(box("row",stageBadge,availabilityBadge,statusHint,restoreCard));
-  if(contacted)dlg.append(contactBanner,replyQuote,sentDetails,retry,inquiry);
+  if(event)dlg.append(el("section",{class:"card","aria-label":"Выбранный просмотр"},
+    el("h3",{},viewingTime(event)),el("p",{},viewingLabel(event)),
+    event.agent?muted(event.agent):null,event.detail?muted(event.detail):null,link(event.pin,"Точка встречи")));
+  const contact=s.inquiries?.[v.id];
+  const savedMessages=s.messages?.filter(m=>m.villa===v.id)||
+    (contact?.reply?[{villa:v.id,direction:"in",channel:contact.reply_channel||contact.channel,stamp:contact.replied_at,body:contact.reply}]:[]);
+  dlg.append(box("row",stageBadge,availabilityBadge,visitBadge,statusHint,restoreCard,
+    contacted||savedMessages.length?btn("К переписке ↓",scrollToChat,"conversation-link"):null));
+  const duplicates=duplicateNotice(v);
+  if(duplicates)dlg.append(duplicates);
   if(v.photos?.length)dlg.append(photoCarousel(v,startPhoto,dlg));
   else dlg.append(el("p",{class:"no-listing-photos"},"В объявлении пока нет сохранённых фотографий."));
   if(card){
@@ -299,8 +436,15 @@ async function openVilla(v,prepared=null,startPhoto=0){
   if(v.facebook_map)dlg.append(listingMapFigure(v));
   dlg.append(el("h3",{},"Локация"),locationLine,map);
   displayMap([]);
-  if(v.author_description)dlg.append(el("h3",{},"Описание автора"),el("p",{class:"villa-description"},v.author_description));
-  if(v.note)dlg.append(el("h3",{},v.source==="HitHouse App"?"Описание из HitHouse":"Сведения из объявления"),el("p",{class:"villa-description"},v.note));
+  const description=box("villa-listing-description"),references=box("villa-listing-references");
+  function showListing(listing){
+    if(listing.author_description)description.append(el("h3",{},"Описание автора"),el("p",{class:"villa-description"},listing.author_description));
+    if(listing.note)description.append(el("h3",{},v.source==="HitHouse App"?"Описание из HitHouse":"Сведения из объявления"),el("p",{class:"villa-description"},listing.note));
+    for(const entry of listing.hithouse||[])references.append(box("row",link(entry.listing,"Карточка в HitHouse")));
+    for(const r of listing.rejections||[])references.append(box("card",flag(r.kind==="offer"?"Предложение отклонено":"Просмотр отклонён","red"),r.comment?el("p",{class:"reject-comment"},r.comment):null));
+    for(const src of listing.sources||[])references.append(box("card",link(src.url,"Источник"),src.description?el("p",{},src.description):null));
+  }
+  dlg.append(description);
   if(card){
     const money=leaseRate(card);
     if(card.lease_term)dlg.append(leaseBadge(card));
@@ -313,24 +457,22 @@ async function openVilla(v,prepared=null,startPhoto=0){
   }
   const original=villaSource(v,v.pin);
   if(original)dlg.append(original);
-  for(const url of v.original_aliases||[])dlg.append(link(url,"Оригинал в Marketplace"));
-  const repeats=s.villas.filter(other=>other.duplicate_of===v.id&&other.url);
-  if(repeats.length)dlg.append(el("details",{},el("summary",{},"Другие объявления этой виллы · "+repeats.length),
-    ...repeats.map(other=>el("p",{},link(other.url,other.title)))));
-  for(const entry of v.hithouse||[]){
-    dlg.append(box("row",link(entry.listing,"Карточка в HitHouse"),entry.original!==v.url?link(entry.original,"Публикация автора"):null));
-  }
-
-  for(const r of (s.rejections||[]).filter(r=>r.villa===v.id))dlg.append(box("card",flag(r.kind==="offer"?"Предложение отклонено":"Просмотр отклонён","red"),r.comment?el("p",{class:"reject-comment"},r.comment):null));
-  for(const rel of (s.source_links||[]).filter(r=>r.villa===v.id)){
-    const src=s.sources.find(x=>x.url===rel.source_url);
-    if(src)dlg.append(box("card",link(src.url,"Источник"),src.description?el("p",{},src.description):null));
-  }
-  dlg.append(noteForm,
-    box("conversation-heading",box("conversation-title",el("h3",{},"Переписка"),chatNumber),chatLinks),history,compose,hint);
+  dlg.append(references);
+  if(!compact)showListing({...v,rejections:(s.rejections||[]).filter(r=>r.villa===v.id),
+    sources:(s.source_links||[]).filter(r=>r.villa===v.id).map(rel=>s.sources.find(x=>x.url===rel.source_url)).filter(Boolean)});
+  chatHeading.append(box("conversation-title",el("h3",{},"Переписка"),chatNumber),chatLinks);
+  dlg.append(noteForm,chatHeading,chatStatus,history);
+  if(contacted)dlg.append(contactBanner,inquiry,retry);
+  dlg.append(compose,hint);
   document.body.append(dlg);dlg.showModal();
-  const timer=setInterval(()=>{if(!document.hidden)reload().catch(e=>hint.textContent=e.message)},3500);
-  dlg.onclose=()=>{clearInterval(timer);dlg.remove()};
+  showMessages(savedMessages,[],false);
+  if(openChat||prepared)scrollToChat();
+  const chatError=()=>{chatStatus.textContent="Не удалось обновить переписку. Повторяем загрузку…"};
+  const timer=setInterval(()=>{if(!document.hidden&&!refreshing)reload().catch(chatError)},3500);
+  dlg.onclose=()=>{
+    clearInterval(timer);dlg.remove();
+    if(tab==="Предложения")load().catch(e=>notice(e.message));
+  };
   try{
     await reload();
     if(prepared&&dlg.open){
@@ -341,7 +483,7 @@ async function openVilla(v,prepared=null,startPhoto=0){
       hint.textContent=s.paused?"Черновик готов. Отправка на паузе.":"Проверь текст перед отправкой.";
       input.focus();
     }
-  }catch(e){hint.textContent=e.message}
+  }catch(e){chatError();hint.textContent=e.message}
 }
 const refreshLogTime=new Intl.DateTimeFormat("ru-RU",{timeZone:"Asia/Makassar",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});
 const refreshLogVersions=new WeakMap();
@@ -396,46 +538,18 @@ function syncReport(r,open,compact){
   }
   return lines;
 }
-let syncTimer;
 $("#refresh").onclick=async()=>{
-  if(refreshRequest)return;
-  const m=mode;refreshRequest=true;updateChatButton();
+  if(refreshRequest||refreshPending(s?.refresh))return;
+  refreshRequest=true;updateChatButton();
   try{
-    const beginning=await action("refresh-chats",{},false);
-    s.refresh=beginning;renderSync(beginning);
+    const current=await action("refresh-chats",{},false);
+    appliedStatus=++statusSequence;
+    s.refresh=current;renderSync(current);
     window.postMessage({type:"villa-panel-wake"},location.origin);
-    const check=async()=>{
-      if(m!==mode)return;
-      try{
-        const next=await action("refresh-status",{id:beginning.id},false);
-        if(m!==mode)return;
-        s.refresh=next;renderSync(next);
-        if(refreshPending(next)){
-          syncTimer=setTimeout(check,1500);return;
-        }
-        refreshRequest=false;updateChatButton();
-        if(!document.querySelector("#view form:focus-within"))await load();
-      }catch(e){refreshRequest=false;s.refresh={};updateChatButton();notice(e.message)}
-    };
-    clearTimeout(syncTimer);await check();
-  }catch(e){refreshRequest=false;updateChatButton();notice(e.message)}
+    if(!refreshPending(current)&&!document.querySelector("dialog[open],#view form:focus-within"))await load();
+  }catch(e){notice(e.message)}
+  finally{refreshRequest=false;updateChatButton();pollSearchProgress()}
 };
-
-let checkingSavedRefresh=false;
-setInterval(async()=>{
-  if(!s||document.hidden||refreshRequest||checkingSavedRefresh||
-      !refreshPending(s.refresh))return;
-  checkingSavedRefresh=true;
-  const previous=s.refresh.id,selectedMode=mode;
-  try{
-    const next=await req("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({mode:selectedMode,action:"refresh-status",data:{id:previous}})});
-    if(mode===selectedMode&&!refreshRequest&&s.refresh?.id===previous){
-      s.refresh=next;renderSync(next);updateChatButton();
-      if(!refreshPending(next)&&!document.querySelector("dialog[open],#view form:focus-within"))await load();
-    }
-  }catch(error){notice(error.message)}finally{checkingSavedRefresh=false}
-},2200);
 
 function facebookImport(){
   const field=el("textarea",{"aria-label":"История Marketplace в JSON",placeholder:"Вставь экспорт локального расширения"});

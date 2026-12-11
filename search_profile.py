@@ -158,7 +158,32 @@ def classify(item,today):
     return shared,str(count),monthly,published
 
 
+RUSSIAN_RENTAL_CHANNELS={"balirentll","balirental","belkin_bali_rent","balichatarenda","arendabali","rent_in_bali"}
+TELEGRAM_POST=re.compile(r"https://t\.me/([a-z][a-z0-9_]{3,31})/([1-9]\d*)/?",re.I)
+
+
+def russian_telegram_post(villa):
+    url=villa["url"] if "url" in villa.keys() else ""
+    post=TELEGRAM_POST.fullmatch(url or "")
+    if not post or post[1].lower()=="hithouseapp":return ""
+    text=" ".join((villa[k] or "") for k in ("source","author_description","note") if k in villa.keys())
+    return url if post[1].lower() in RUSSIAN_RENTAL_CHANNELS or re.search(r"[А-Яа-яЁё]{3}",text) else ""
+
+
+def russian_first_message(post,shared,price,lease_term,deadline):
+    months="января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+    date_text=f"{deadline.day} {months[deadline.month-1]}"
+    who="Мы с женой и шестимесячной дочкой. Можно ли нам втроём снять эту комнату? " if shared else ""
+    stay=f"Можем заехать в любой день до {date_text} включительно. "
+    term="Вижу, что аренда долгосрочная. Рассмотрите срок до двух месяцев с возможностью продления?" if lease_term else "Можно ли снять на срок до двух месяцев с возможностью продления?"
+    cost=f"Какие обязательные расходы идут сверх {price:,} IDR в месяц?".replace(","," ") if price and not lease_term else "Сколько будет стоить месяц со всеми обязательными расходами?"
+    return (f"Здравствуйте! Пишу по вашему объявлению {post}\n\n"+who+stay+term+" "+cost+
+            " Пришлите, пожалуйста, точку на карте. Слышно ли рядом дорогу или стройку?")
+
+
 def first_message(villa,shared,price,lease_term="",move_in_by=LAST_DAY):
+    post=russian_telegram_post(villa)
+    if post:return russian_first_message(post,shared,price,lease_term,move_in_by)
     ref=villa["url"] or villa["title"]
     greeting="Hi! We liked the room in your listing." if shared else "Hi! We liked your place."
     area=villa["area"] if "area" in villa.keys() else ""
@@ -168,7 +193,7 @@ def first_message(villa,shared,price,lease_term="",move_in_by=LAST_DAY):
     if not lease_term and price is not None and area in AREAS and not shared:
         rate_m=f"{price/1_000_000:g}"
         greeting=f"Hello! We liked your place in {area}, listed at IDR {rate_m} million per month."
-    family=" We’re a family with a young child. Would that work for this room?" if shared else ""
+    family=" My wife and I would be staying with our six-month-old daughter. Would the three of us be welcome in this room?" if shared else ""
     deadline=f"{move_in_by:%B} {move_in_by.day}"
     if lease_term:
         listed="a yearly lease" if lease_term=="yearly" else "a longer lease"

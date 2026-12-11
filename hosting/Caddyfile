@@ -1,11 +1,56 @@
 {$SCOUT_DOMAIN} {
-    basic_auth {
-        {$SCOUT_USER} {$SCOUT_PASSWORD_HASH}
+    @homeIcons {
+        path /apple-touch-icon*.png /scout-*.png /favicon.ico /app.webmanifest
+        file {
+            root /srv/bali-villa-scout/icons
+        }
     }
-    header Cache-Control "private, no-store"
+    handle @homeIcons {
+        root * /srv/bali-villa-scout/icons
+        header Cache-Control "public, max-age=86400"
+        file_server
+    }
+    @internalMedia path /_scout/media/*
+    respond @internalMedia 404
+    @shell path / /scout-ui/*
+    route @shell {
+        @static file {
+            root /srv/bali-villa-scout/ui
+            try_files {path}index.html {path}
+        }
+        handle @static {
+            encode gzip
+            header / Cache-Control "no-cache"
+            header /scout-ui/* Cache-Control "public, max-age=31536000, immutable"
+            header Content-Security-Policy "default-src 'self'; img-src 'self' https: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'"
+            header Referrer-Policy "no-referrer"
+            header X-Content-Type-Options "nosniff"
+            rewrite * {file_match.relative}
+            file_server {
+                root /srv/bali-villa-scout/ui
+            }
+        }
+    }
+    @preview path_regexp preview ^/scout-preview/[a-f0-9]{24}/[1-9][0-9]?/([a-f0-9]{24}|base)/(480|640|800|view)$
+    route @preview {
+        @stored file {
+            root /srv/bali-villa-scout/previews
+            try_files {path}.webp {path}.jpg {path}.png
+        }
+        handle @stored {
+            header Cache-Control "private, max-age=2592000, immutable"
+            rewrite * {file_match.relative}
+            file_server {
+                root /srv/bali-villa-scout/previews
+            }
+        }
+    }
+    @privateData not path / /scout-ui/* /scout-preview/* /photos/* /apple-touch-icon*.png /scout-*.png /favicon.ico /app.webmanifest
+    header @privateData Cache-Control "private, no-store"
     header X-Robots-Tag "noindex, nofollow"
     reverse_proxy 127.0.0.1:18767 {
         header_up -Authorization
+        header_up -X-Scout-Media-Key
         header_up X-Scout-Proxy {$VILLA_PROXY_KEY}
     }
     handle_errors {

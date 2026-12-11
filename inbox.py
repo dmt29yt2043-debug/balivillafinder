@@ -11,18 +11,58 @@ WA_FOLDER = Path.home() / "Library/Group Containers/group.net.whatsapp.WhatsApp.
 APPLE_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 STATUS = {"available":"Свободна", "unknown":"Уточняется", "unavailable":"Недоступна", "unsuitable":"Не подошла", "rented":RENTED_STATUS}
 THREAD_URL = re.compile(r"^https://(?:www\.)?(?:facebook\.com/messages|messenger\.com)/(?:e2ee/)?t/[\w.-]+/?$")
+FACEBOOK_LISTING = re.compile(r"https://www\.facebook\.com/(?:marketplace/item/\d+|groups/[^/]+/(?:posts|permalink)/\d+)/?")
 PHONE = re.compile(r"\d{7,15}")
+
+def viewable_offers(db):
+    return {r["id"]:dict(r) for r in db.execute("""SELECT v.id,v.title,v.offer_review,
+        (coalesce(c.review,'')='thinking' OR EXISTS(SELECT 1 FROM deferred_conversations d WHERE d.villa=v.id)) AS deferred FROM villas v
+        LEFT JOIN search_cards c ON c.villa=v.id
+        WHERE v.closed=0 AND v.offer_review NOT IN ('skipped','awaiting_details')
+        AND coalesce(c.review,'')!='rejected' AND (v.available='available' OR
+            (v.available='unknown' AND EXISTS (SELECT 1 FROM proposals p WHERE p.villa=v.id
+            AND p.state IN ('offered','reserved','calendar_pending','confirmed','recorded')
+            AND julianday(p.start)>=julianday('now'))))""")}
+
+def offer_previews(db):
+    """Latest conversation entry for each visible offer, independent of the global history limit."""
+    rows=db.execute("""WITH offers AS (
+        SELECT id FROM villas WHERE closed=0 AND (offer_review IN ('pending','accepted') OR available='available')
+    ), entries AS (
+        SELECT m.villa,m.direction,m.body,m.stamp,'' AS state,m.rowid AS seq
+        FROM offers JOIN messages m ON m.villa=offers.id
+        WHERE m.direction IN ('in','out') AND trim(m.body)!=''
+        UNION ALL
+        SELECT d.villa,'out',d.body,d.stamp,d.state,d.rowid
+        FROM offers JOIN drafts d ON d.villa=offers.id JOIN manual_replies r ON r.id=d.id
+        WHERE r.observed='' AND d.state NOT IN ('draft','superseded') AND trim(d.body)!=''
+    ), ranked AS (
+        SELECT *,row_number() OVER (PARTITION BY villa
+            ORDER BY julianday(stamp) DESC,(state!='') DESC,seq DESC) AS position FROM entries
+    ) SELECT villa,direction,body,stamp,state FROM ranked WHERE position=1""")
+    return {r["villa"]:{k:r[k] for k in ("direction","body","stamp","state")} for r in rows}
 
 def viewing_questions(db):
     rows=db.execute("""SELECT m.villa,m.body FROM villas v JOIN messages m ON m.rowid=(
         SELECT r.rowid FROM messages r WHERE r.villa=v.id ORDER BY r.stamp DESC,r.rowid DESC LIMIT 1)
         WHERE v.offer_review='accepted' AND v.closed=0 AND m.direction='in'
+        AND NOT EXISTS(SELECT 1 FROM dismissed_replies d WHERE d.villa=v.id AND d.message=m.id AND d.revision=m.revision)
+        AND NOT EXISTS(SELECT 1 FROM manual_viewing_agreements a WHERE a.villa=v.id)
         AND v.visit NOT IN ('confirmed','confirmed_existing','recorded','reserved')""")
     return {r["villa"]:r["body"] for r in rows if re.search(
         r"\b(what time|which time|when (?:can|could|would|are) you|does .{0,28} work for you|please confirm.{0,22}(?:time|viewing))\b",
         r["body"],re.I)}
 
 def set_status(db, vid, status):
+    if status in ("viewing_agreed","clear_viewing_agreement"):
+        if status=="clear_viewing_agreement":
+            db.execute("DELETE FROM manual_viewing_agreements WHERE villa=?",(vid,))
+        else:
+            if not db.execute("SELECT 1 FROM villas WHERE id=? AND closed=0",(vid,)).fetchone():
+                raise ValueError("Отметить просмотр можно только у открытой виллы")
+            db.execute("""INSERT OR IGNORE INTO manual_viewing_agreements SELECT id FROM villas
+                WHERE id=? AND closed=0 AND visit NOT IN ('confirmed','confirmed_existing')""",(vid,))
+        return
     if status not in STATUS: raise ValueError("Выберите статус из списка")
     v = db.execute("SELECT * FROM villas WHERE id=?", (vid,)).fetchone()
     if not v: raise ValueError("Вилла не найдена")
@@ -44,24 +84,23 @@ def contacts(db,vid,demo=False):
     return [dict(r) for r in db.execute("SELECT channel,thread FROM threads WHERE villa=? ORDER BY channel DESC,thread",(vid,)) if
             (r["channel"]=="whatsapp" and (PHONE.fullmatch(r["thread"]) or (demo and r["thread"].startswith("demo-")))) or
             (r["channel"]=="telegram" and telegram_recipient(r["thread"])) or
-            (r["channel"]=="messenger" and (THREAD_URL.fullmatch(r["thread"]) or re.fullmatch(r"https://www\.facebook\.com/(?:marketplace/item/\d+|groups/[^/]+/(?:posts|permalink)/\d+)/?",r["thread"])))]
+            (r["channel"]=="messenger" and (THREAD_URL.fullmatch(r["thread"]) or FACEBOOK_LISTING.fullmatch(r["thread"])))]
 
 def displayed_messages(db, messages):
-    # A browser receipt and the Mac archive can describe the same WhatsApp send.
-    # Keep the real archive entry, including if two genuine messages share their text.
-    synthetic={uid("whatsapp",r["thread"],"panel-observed:"+r["id"]) for r in
-               db.execute("SELECT id,thread FROM drafts WHERE channel='whatsapp' AND state='sent'")}
+    # Prefer the chat's timestamp when a later refresh also observes a panel receipt.
+    synthetic={uid(r["channel"],r["thread"],"panel-observed:"+r["id"]) for r in
+               db.execute("SELECT id,channel,thread FROM drafts WHERE state='sent'")}
     native={}
     for m in messages:
-        if m["channel"]=="whatsapp" and m["direction"]=="out" and m["id"] not in synthetic:
-            native.setdefault((m["thread"],m["body"]),[]).append(datetime.fromisoformat(m["stamp"]))
+        if m["direction"]=="out" and m["id"] not in synthetic:
+            native.setdefault((m["channel"],m["thread"],m["body"]),[]).append(datetime.fromisoformat(m["stamp"]))
     return [m for m in messages if m["id"] not in synthetic or not any(
         abs((stamp-datetime.fromisoformat(m["stamp"])).total_seconds())<300
-        for stamp in native.get((m["thread"],m["body"]),()))]
+        for stamp in native.get((m["channel"],m["thread"],m["body"]),()))]
 
 
 def inquiry_statuses(db, villa=None):
-    """Use the first availability request as the lower bound for this property's replies."""
+    """Show the latest exchange across this villa's linked chats since its availability inquiry."""
     rows=db.execute("""WITH inquiries AS (
         SELECT d.*,r.error,r.observed,row_number() OVER (
             PARTITION BY d.villa ORDER BY d.stamp DESC,d.rowid DESC) AS position
@@ -69,51 +108,85 @@ def inquiry_statuses(db, villa=None):
         JOIN search_cards c ON c.villa=v.id LEFT JOIN browser_outreach j ON j.id=d.id
         WHERE c.review='contacted' AND (? IS NULL OR c.villa=?) AND
         (j.inquiry=1 OR (j.id IS NULL AND v.url!='' AND instr(d.body,v.url)>0 AND
-          (d.body LIKE '%two full months%' OR d.body LIKE '%December 17%'))))
+          (d.body LIKE '%two full months%' OR d.body LIKE '%December 17%')))),
+        conversation AS (
+            SELECT x.rowid AS seq,x.* FROM inquiries i JOIN messages x ON x.villa=i.villa
+            WHERE i.position=1 AND (i.state='sent' OR i.observed!='') AND x.stamp>=i.stamp
+            AND x.direction IN ('in','out') AND ((x.channel=i.channel AND x.thread=i.thread)
+                OR EXISTS (SELECT 1 FROM threads t WHERE t.villa=x.villa AND t.channel=x.channel AND t.thread=x.thread)))
         SELECT i.villa,i.id,i.state,i.body,i.error,i.stamp,i.channel,i.thread,
-               m.body AS reply,m.stamp AS replied_at,
+               m.body AS reply,m.stamp AS replied_at,m.channel AS reply_channel,
                latest.direction AS last_direction,latest.body AS last_body,latest.stamp AS last_stamp,
-               (m.id IS NOT NULL AND latest.direction='in') AS needs_reply FROM inquiries i LEFT JOIN messages m ON m.rowid=(
-            SELECT x.rowid FROM messages x WHERE x.villa=i.villa AND x.direction='in'
-            AND x.channel=i.channel AND x.thread=i.thread AND x.stamp>=i.stamp
-            AND (i.state='sent' OR i.observed!='') ORDER BY x.stamp DESC,x.rowid DESC LIMIT 1)
+               latest.id AS last_message,latest.revision AS last_revision,
+               (m.id IS NOT NULL AND latest.direction='in' AND dismissed.message IS NULL) AS needs_reply FROM inquiries i LEFT JOIN messages m ON m.rowid=(
+            SELECT seq FROM conversation WHERE villa=i.villa AND direction='in'
+            ORDER BY stamp DESC,seq DESC LIMIT 1)
         LEFT JOIN messages latest ON latest.rowid=(
-            SELECT x.rowid FROM messages x WHERE x.villa=i.villa AND x.channel=i.channel AND x.thread=i.thread
-            AND x.direction IN ('in','out') AND x.stamp>=i.stamp
-            AND (i.state='sent' OR i.observed!='') ORDER BY x.stamp DESC,x.rowid DESC LIMIT 1)
+            SELECT seq FROM conversation WHERE villa=i.villa ORDER BY stamp DESC,seq DESC LIMIT 1)
+        LEFT JOIN dismissed_replies dismissed ON dismissed.villa=i.villa AND dismissed.message=latest.id AND dismissed.revision=latest.revision
         WHERE i.position=1""",(villa,villa))
     result={r["villa"]:dict(r) for r in rows}
     # Include the user's submitted reply while the browser is still delivering it.
     # Unsubmitted suggestions never enter manual_replies.
-    for r in db.execute("""SELECT d.villa,d.channel,d.thread,d.stamp,d.state,d.body FROM drafts d
+    for r in db.execute("""SELECT d.villa,d.channel,d.thread,d.stamp,d.state,d.body,t.villa AS linked_villa FROM drafts d
             JOIN manual_replies r USING(id)
+            LEFT JOIN threads t ON t.villa=d.villa AND t.channel=d.channel AND t.thread=d.thread
             WHERE (? IS NULL OR d.villa=?) AND d.state NOT IN ('draft','superseded')
             AND r.observed='' ORDER BY d.stamp,d.rowid""",(villa,villa)):
         contact=result.get(r["villa"])
-        if not contact or not contact["reply"] or (r["channel"],r["thread"])!=(contact["channel"],contact["thread"]):continue
+        if not contact or not contact["reply"]:continue
+        if not r["linked_villa"] and (r["channel"],r["thread"])!=(contact["channel"],contact["thread"]):continue
         if datetime.fromisoformat(r["stamp"])<datetime.fromisoformat(contact["last_stamp"]):continue
+        if r["state"] in ("failed","expired"):
+            contact["delivery_state"]=r["state"]
+            continue
         contact.update(last_direction="out",last_body=r["body"],last_stamp=r["stamp"],
                        delivery_state=r["state"],needs_reply=0)
     return result
 
 
-def detail(db,vid,demo=False):
-    villa=db.execute("SELECT personal_note,available,next_step FROM villas WHERE id=?",(vid,)).fetchone()
+def dismiss_reply(db,vid,message,revision):
+    db.execute("""INSERT OR IGNORE INTO dismissed_replies(villa,message,revision)
+        SELECT villa,id,revision FROM messages WHERE villa=? AND id=? AND revision=? AND direction='in'""",
+        (vid,message,revision))
+
+
+def villa_status(db,vid):
+    villa=db.execute("""SELECT available,next_step,visit,closed,
+        EXISTS(SELECT 1 FROM manual_viewing_agreements a WHERE a.villa=v.id) AS manual_viewing
+        ,a.start AS agreed_start FROM villas v LEFT JOIN agreed_viewing_times a ON a.villa=v.id WHERE v.id=?""",(vid,)).fetchone()
     if not villa: raise ValueError("Вилла не найдена")
+    return dict(villa)
+
+
+def detail(db,vid,demo=False):
+    status=villa_status(db,vid)
+    personal_note=db.execute("SELECT personal_note FROM villas WHERE id=?",(vid,)).fetchone()[0]
     messages=[dict(r) for r in db.execute("""SELECT m.* FROM messages m WHERE villa=? OR (villa IS NULL AND EXISTS
         (SELECT 1 FROM threads t WHERE t.villa=? AND t.channel=m.channel AND t.thread=m.thread))
         ORDER BY julianday(m.stamp),m.rowid""",(vid,vid))]
-    replies=[dict(r) for r in db.execute("""SELECT d.id,d.channel,d.thread,d.body,d.state,d.stamp,r.error,r.observed
-       FROM drafts d JOIN manual_replies r ON r.id=d.id WHERE d.villa=? ORDER BY julianday(d.stamp),d.rowid""",(vid,))]
+    replies=[dict(r) for r in db.execute("""SELECT d.id,d.channel,d.thread,d.body,d.state,d.stamp,r.error,r.observed,r.expires,
+        (d.state='queued' AND j.inquiry=0 AND EXISTS (SELECT 1 FROM browser_reply_dispatch p WHERE p.id=d.id)) AS cancel_reply,
+        (j.inquiry=0 AND d.purpose='Ответ из карточки' AND d.state IN ('expired','failed') AND r.observed=''
+        AND v.closed=0 AND coalesce(c.review,'')!='rejected'
+        AND EXISTS (SELECT 1 FROM threads t WHERE t.villa=d.villa AND t.channel=d.channel AND t.thread=d.thread)) AS retry_reply
+       FROM drafts d JOIN manual_replies r USING(id) LEFT JOIN browser_outreach j USING(id)
+       JOIN villas v ON v.id=d.villa LEFT JOIN search_cards c ON c.villa=d.villa
+       WHERE d.villa=? ORDER BY julianday(d.stamp),d.rowid""",(vid,))]
+    replies.extend(dict(r) for r in db.execute("""SELECT n.id,n.channel,n.thread,n.notes AS body,n.state,n.stamp,n.error,'' AS observed
+        FROM note_replies n WHERE villa=? AND NOT EXISTS(SELECT 1 FROM drafts d WHERE d.id=n.id)
+        ORDER BY n.stamp,n.rowid""",(vid,)))
+    replies.sort(key=lambda r:r["stamp"])
     card=db.execute("SELECT shared,monthly_idr,review,lease_term FROM search_cards WHERE villa=?",(vid,)).fetchone()
     preview=""
-    if card and card["review"]=="contacted" and replies and replies[-1]["state"] in ("failed","expired","superseded"):
+    contact=inquiry_statuses(db,vid).get(vid)
+    if card and card["review"]=="contacted" and contact and contact["state"] in ("failed","expired","superseded") and not contact["reply"]:
         from search_profile import criteria, first_message
         deadline=date.fromisoformat(criteria(db)["move_in_by"])
         preview=first_message(db.execute("SELECT * FROM villas WHERE id=?",(vid,)).fetchone(),card["shared"],card["monthly_idr"],card["lease_term"],deadline)
     inquiry_key=uid("manual-reply",vid,uid("availability",vid,setting(db,"run_id")))
     retry=next((r["id"] for r in replies if r["id"]==inquiry_key and r["state"] in ("failed","expired") and not r["observed"]),None)
-    return dict(contact=inquiry_statuses(db,vid).get(vid),messages=displayed_messages(db,messages),replies=replies,retry_inquiry=retry if setting(db,"search_chat") else None,routes=contacts(db,vid,demo),personal_note=villa["personal_note"],available=villa["available"],next_step=villa["next_step"],review=card["review"] if card else None,inquiry_preview=preview)
+    return dict(contact=contact,messages=displayed_messages(db,messages),replies=replies,retry_inquiry=retry if setting(db,"search_chat") else None,routes=contacts(db,vid,demo),personal_note=personal_note,**status,review=card["review"] if card else None,inquiry_preview=preview)
 
 def save_personal_note(db,vid,text,previous):
     if not isinstance(text,str) or not isinstance(previous,str):
@@ -126,6 +199,13 @@ def save_personal_note(db,vid,text,previous):
     return {"saved":bool(updated),"personal_note":row["personal_note"]}
 
 def review_offer(db,vid,choice):
+    if choice in ("defer","resume"):
+        if choice=="defer":
+            if vid not in viewable_offers(db):raise ValueError("Предложение больше не доступно")
+            db.execute("INSERT OR IGNORE INTO deferred_conversations VALUES(?)",(vid,))
+        else:
+            db.execute("DELETE FROM deferred_conversations WHERE villa=?",(vid,))
+        return {"deferred":choice=="defer"}
     if choice not in ("accepted","skipped"):raise ValueError("Неизвестное решение")
     villa=db.execute("SELECT * FROM villas WHERE id=?",(vid,)).fetchone()
     if not villa:raise ValueError("Вилла не найдена")
@@ -136,9 +216,13 @@ def review_offer(db,vid,choice):
         set_status(db,vid,"unsuitable")
     elif not db.execute("SELECT 1 FROM proposals WHERE villa=? AND julianday(start)>=julianday('now') AND state IN ('offered','confirmed','reserved','recorded','calendar_pending')",(vid,)).fetchone():
         from core import draft
-        msg=db.execute("SELECT id FROM messages WHERE villa=? AND direction='in' ORDER BY stamp DESC LIMIT 1",(vid,)).fetchone()
+        msg=db.execute("SELECT id,channel FROM messages WHERE villa=? AND direction='in' ORDER BY stamp DESC LIMIT 1",(vid,)).fetchone()
         identity=villa["url"] or villa["ref"] or villa["pin"]
-        draft(db,vid,"Запрос просмотра","Thank you for suggesting this villa! "+(identity+" " if identity else "")+"When would be a good time to view it?",msg[0] if msg else "selected-offer")
+        from search_profile import russian_telegram_post
+        phrase="Thank you for suggesting this villa! "+(identity+" " if identity else "")+"When would be a good time to view it?"
+        if msg and msg["channel"]=="telegram" and russian_telegram_post(villa):
+            phrase=f"Спасибо за предложение! Когда можно посмотреть виллу? {identity}".strip()
+        draft(db,vid,"Запрос просмотра",phrase,msg[0] if msg else "selected-offer")
     log(db,"Согласование","Выбрано для просмотра" if choice=="accepted" else "Предложение пропущено")
     prepared=db.execute("SELECT body,channel,thread FROM drafts WHERE villa=? AND purpose='Запрос просмотра' AND state='draft' ORDER BY rowid DESC LIMIT 1",(vid,)).fetchone()
     return {"state":choice,"draft":dict(prepared) if prepared else None}
@@ -191,6 +275,9 @@ def confirm_viewing(db,pid,demo=False,google=None):
             if start<at+timedelta(minutes=VISIT) and end>at:raise ValueError("В это время уже есть просмотр")
         if google and google.busy(start,end):raise ValueError("Google Календарь занят")
     phrase="Thanks! We confirm the viewing on "+start.strftime("%B %d at %H:%M")+" Bali time. See you there!"
+    from search_profile import russian_telegram_post
+    if p["channel"]=="telegram" and russian_telegram_post(db.execute("SELECT * FROM villas WHERE id=?",(p["villa"],)).fetchone()):
+        phrase=f"Спасибо! Подтверждаем просмотр {start:%d.%m} в {start:%H:%M} по Бали. До встречи!"
     key=queue_reply(db,p["villa"],p["channel"],p["thread"],phrase,uid("confirm-viewing",pid),demo)
     db.execute("INSERT INTO viewing_confirmations VALUES(?,?)",(pid,key))
     db.execute("UPDATE proposals SET state='reserved',detail='Ожидаем подтверждения отправки' WHERE id=?",(pid,))
@@ -199,10 +286,16 @@ def confirm_viewing(db,pid,demo=False,google=None):
     return {"state":"confirmed" if demo else "reserved","id":key,"channel":p["channel"]}
 
 
-def queue_reply(db,vid,channel,thread,body,nonce,demo=False):
-    body=body.strip()
-    if not 0<len(body)<=4000 or not re.fullmatch(r"[\w-]{12,80}",nonce): raise ValueError("Введите ответ до 4000 знаков")
-    if {"channel":channel,"thread":thread} not in contacts(db,vid,demo):raise ValueError("Этот диалог не привязан к вилле")
+def queue_reply(db,vid,channel,thread,body,nonce,demo=False,*,resolve_author=False):
+    if not isinstance(body,str) or not body.strip() or len(body)>4000 or not re.fullmatch(r"[\w-]{12,80}",nonce):
+        raise ValueError("Введите ответ до 4000 знаков")
+    if resolve_author:
+        from search_profile import russian_telegram_post
+        villa=db.execute("SELECT * FROM villas WHERE id=?",(vid,)).fetchone()
+        if not (villa and channel=="telegram" and russian_telegram_post(villa)==thread and
+                nonce==uid("availability",vid,setting(db,"run_id"))):
+            raise ValueError("Нужна исходная публикация выбранной виллы")
+    elif {"channel":channel,"thread":thread} not in contacts(db,vid,demo):raise ValueError("Этот диалог не привязан к вилле")
     key=uid("manual-reply",vid,nonce)
     old=db.execute("SELECT * FROM drafts WHERE id=?",(key,)).fetchone()
     if old:
@@ -219,8 +312,11 @@ def queue_reply(db,vid,channel,thread,body,nonce,demo=False):
 
 def expire(db):
     cutoff=now()
-    db.execute("""UPDATE drafts SET state='expired' WHERE state IN ('armed','queued') AND id IN (SELECT id FROM manual_replies WHERE expires<?)""",(cutoff,))
-    db.execute("""UPDATE drafts SET state='uncertain' WHERE state='inflight' AND id IN (SELECT id FROM manual_replies WHERE expires<?)""",(cutoff,))
+    db.execute("""UPDATE drafts SET state='expired' WHERE state IN ('armed','queued') AND id IN
+        (SELECT id FROM manual_replies WHERE julianday(expires)<=julianday(?))
+        AND id NOT IN (SELECT id FROM browser_reply_dispatch)""",(cutoff,))
+    db.execute("""UPDATE drafts SET state='uncertain' WHERE state='inflight' AND id IN
+        (SELECT id FROM manual_replies WHERE julianday(expires)<=julianday(?))""",(cutoff,))
 
 def readonly(path):
     return sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3)

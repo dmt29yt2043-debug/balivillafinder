@@ -138,3 +138,5 @@ nav{gap:3px}nav button{white-space:nowrap}
 .villa-review-actions .reject-action{border-radius:22px;color:#9c303d}
 .villa-review-feedback{margin:-8px 0 12px;color:#9c303d}
 .villa-review-feedback:empty{margin:0}
+
+.cover-open{touch-action:pan-y pinch-zoom}

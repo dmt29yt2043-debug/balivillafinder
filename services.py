@@ -141,7 +141,14 @@ class Google:
     def record(self,p,v):
         start=datetime.fromisoformat(p["start"])
         eid="b"+p["id"]
-        body=dict(id=eid,summary="Удержание · "+v["title"][:80],location=p["pin"],description="Личный резерв. Подтверждение риелтору отключено.\n"+(v["url"] or "")+"\n"+(v["phone"] or ""),start={"dateTime":start.isoformat()},end={"dateTime":(start+timedelta(minutes=VISIT)).isoformat()},extendedProperties={"private":{"villaProposal":p["id"]}})
+        body=dict(id=eid,location=p["pin"] or "",start={"dateTime":start.isoformat()},
+                  end={"dateTime":(start+timedelta(minutes=VISIT)).isoformat()},
+                  extendedProperties={"private":{"villaProposal":p["id"]}})
+        if p["state"]=="confirmed":
+            body.update(summary="Просмотр · "+v["title"][:80],visibility="private",
+                        description="Время подтверждено в переписке.\n"+(v["url"] or ""))
+        else:
+            body.update(summary="Удержание · "+v["title"][:80],description="Личный резерв. Подтверждение риелтору отключено.\n"+(v["url"] or "")+"\n"+(v["phone"] or ""))
         try:self.api(self.event_url()+"?sendUpdates=none","POST",body)
         except RemoteError as e:
             if e.status!=409 or not self.existing(eid,p["id"]):raise
@@ -232,10 +239,19 @@ def reconcile_calendar(db,g,clock=None):
         except RemoteError as exc:
             if exc.status not in (404,410):raise
         db.execute("UPDATE proposals SET event='' WHERE id=?",(p["id"],))
-    for p in db.execute("SELECT p.*,v.title FROM proposals p JOIN villas v ON v.id=p.villa WHERE p.state='confirmed' AND p.event<>'' AND p.detail<>'Подтверждено риелтору'").fetchall():
-        if g.existing(p["event"],p["id"]):
-            g.api(g.event_url()+"/"+p["event"]+"?sendUpdates=none","PATCH",{"summary":"Просмотр · "+p["title"][:80],"description":"Время подтверждено в переписке. "+p["pin"]})
-            db.execute("UPDATE proposals SET detail='Подтверждено риелтору' WHERE id=?",(p["id"],))
+    for p in db.execute("""SELECT p.*,v.title,v.url FROM proposals p JOIN villas v ON v.id=p.villa
+            WHERE p.state='confirmed' AND (p.event='' OR p.detail<>'Подтверждено риелтору')
+            AND julianday(p.start)>julianday(?)""", ((clock or datetime.now(BALI)).isoformat(),)).fetchall():
+        eid=p["event"] or "b"+p["id"]
+        if g.existing(eid,p["id"]):
+            g.api(g.event_url()+"/"+eid+"?sendUpdates=none","PATCH",{
+                "summary":"Просмотр · "+p["title"][:80],"description":"Время подтверждено в переписке.\n"+(p["url"] or ""),
+                "location":p["pin"] or "","visibility":"private"})
+        elif p["event"]:
+            continue
+        else:
+            eid=g.record(p,p)
+        db.execute("UPDATE proposals SET event=?,detail='Подтверждено риелтору' WHERE id=?",(eid,p["id"]))
 
 def coordinator_reply(db,command,clock=None):
     clock=clock or datetime.now(BALI)

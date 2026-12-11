@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from gallery import PHOTO_LIMIT, save_photos
 import search_profile
+import source_intake
 
 BALI = timezone(timedelta(hours=8), "WITA")
 VISIT = 20
@@ -15,7 +16,7 @@ BUFFER = 10
 RENTED_STATUS = "Уже сдана"
 PHOTO_TABLE = f"""CREATE TABLE IF NOT EXISTS villa_photos (
  villa TEXT REFERENCES villas(id) ON DELETE CASCADE, slot INTEGER CHECK(slot BETWEEN 1 AND {PHOTO_LIMIT}),
- identity TEXT, url TEXT, mime TEXT, bytes BLOB, source TEXT, PRIMARY KEY(villa,slot)
+ identity TEXT, url TEXT, mime TEXT, bytes BLOB, source TEXT, revision TEXT NOT NULL DEFAULT 'base', PRIMARY KEY(villa,slot)
 );"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS villas (
@@ -26,6 +27,9 @@ CREATE TABLE IF NOT EXISTS villas (
  sheet_phone TEXT DEFAULT '', dirty INTEGER DEFAULT 0, personal_note TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS favorites (
+ villa TEXT PRIMARY KEY REFERENCES villas(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS opened_listings (
  villa TEXT PRIMARY KEY REFERENCES villas(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS deferred_conversations (
@@ -47,12 +51,26 @@ CREATE TABLE IF NOT EXISTS threads (channel TEXT, thread TEXT, villa TEXT REFERE
 CREATE TABLE IF NOT EXISTS messages (
  id TEXT PRIMARY KEY, channel TEXT, thread TEXT, villa TEXT, stamp TEXT, direction TEXT, body TEXT, revision INTEGER DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS dismissed_replies (
+ villa TEXT REFERENCES villas(id) ON DELETE CASCADE, message TEXT REFERENCES messages(id) ON DELETE CASCADE,
+ revision INTEGER NOT NULL, PRIMARY KEY(villa,message,revision)
+);
+CREATE TABLE IF NOT EXISTS manual_viewing_agreements (
+ villa TEXT PRIMARY KEY REFERENCES villas(id) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS clear_manual_viewing AFTER UPDATE OF visit,closed ON villas
+ WHEN NEW.visit IS NOT OLD.visit OR NEW.closed=1
+ BEGIN DELETE FROM manual_viewing_agreements WHERE villa=NEW.id; END;
 CREATE TABLE IF NOT EXISTS drafts (
  id TEXT PRIMARY KEY, villa TEXT, channel TEXT, purpose TEXT, body TEXT, state TEXT DEFAULT 'draft', stamp TEXT
 );
 CREATE TABLE IF NOT EXISTS proposals (
  id TEXT PRIMARY KEY, villa TEXT, start TEXT, pin TEXT, state TEXT, event TEXT DEFAULT '', notice TEXT DEFAULT '', detail TEXT DEFAULT ''
 );
+CREATE VIEW IF NOT EXISTS agreed_viewing_times AS
+ SELECT villa,coalesce(min(CASE WHEN julianday(start)>=julianday('now') THEN start END),max(start)) AS start
+ FROM proposals WHERE state='confirmed' OR (state='reserved' AND detail='Ранее согласовано в переписке')
+ GROUP BY villa;
 CREATE TABLE IF NOT EXISTS windows (start TEXT PRIMARY KEY, end TEXT NOT NULL, origin TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS travel (origin TEXT, dest TEXT, minutes INTEGER, PRIMARY KEY(origin,dest));
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT);
@@ -74,8 +92,17 @@ CREATE TABLE IF NOT EXISTS manual_replies (
  id TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE, expires TEXT NOT NULL,
  observed TEXT DEFAULT '',error TEXT DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS note_replies (
+ id TEXT PRIMARY KEY, villa TEXT NOT NULL REFERENCES villas(id) ON DELETE CASCADE,
+ channel TEXT NOT NULL, thread TEXT NOT NULL, notes TEXT NOT NULL, nonce TEXT NOT NULL,
+ run TEXT NOT NULL, stamp TEXT NOT NULL, state TEXT NOT NULL, error TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS browser_outreach (
  id TEXT PRIMARY KEY REFERENCES manual_replies(id) ON DELETE CASCADE, run TEXT NOT NULL, inquiry INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS browser_reply_dispatch (
+ id TEXT PRIMARY KEY REFERENCES browser_outreach(id) ON DELETE CASCADE,
+ next_attempt TEXT NOT NULL, token TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS chat_refresh (
  id TEXT PRIMARY KEY, started TEXT NOT NULL, whatsapp TEXT DEFAULT '', messenger TEXT DEFAULT '', claimed TEXT DEFAULT ''
@@ -88,10 +115,36 @@ CREATE TABLE IF NOT EXISTS browser_inbox_plan (
  channel TEXT NOT NULL, targets TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', PRIMARY KEY(job,channel)
 );
 CREATE TABLE IF NOT EXISTS browser_refresh_messages (job TEXT REFERENCES chat_refresh(id) ON DELETE CASCADE,message TEXT NOT NULL,PRIMARY KEY(job,message));
+CREATE TABLE IF NOT EXISTS browser_inbox_checked (
+ channel TEXT NOT NULL, thread TEXT NOT NULL, stamp TEXT NOT NULL, PRIMARY KEY(channel,thread)
+);
+CREATE TABLE IF NOT EXISTS browser_inbox_visits (
+ job TEXT REFERENCES chat_refresh(id) ON DELETE CASCADE, channel TEXT, thread TEXT, PRIMARY KEY(job,channel,thread)
+);
 CREATE TABLE IF NOT EXISTS market_chats (url TEXT PRIMARY KEY, seller TEXT NOT NULL, title TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS channel_checks (
  source_url TEXT PRIMARY KEY REFERENCES sources(url) ON DELETE CASCADE, run TEXT NOT NULL,
  scanned INTEGER NOT NULL, added INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS source_screening (
+ day TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, item TEXT NOT NULL,
+ seen INTEGER NOT NULL DEFAULT 0, result TEXT, PRIMARY KEY(day,source,item)
+);
+CREATE TABLE IF NOT EXISTS source_screening_totals (
+ day TEXT NOT NULL, source TEXT NOT NULL, title TEXT NOT NULL, observed INTEGER NOT NULL,
+ PRIMARY KEY(day,source)
+);
+CREATE TABLE IF NOT EXISTS group_feed_attempts (
+ source_url TEXT PRIMARY KEY REFERENCES sources(url) ON DELETE CASCADE,
+ stamp TEXT NOT NULL,reason TEXT NOT NULL,observed INTEGER NOT NULL,scanned INTEGER NOT NULL,added INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS group_feed_posts (
+ run TEXT NOT NULL, source_url TEXT NOT NULL REFERENCES sources(url) ON DELETE CASCADE,
+ post_id TEXT NOT NULL, payload TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(run,source_url,post_id)
+);
+CREATE TABLE IF NOT EXISTS telegram_page_cache (
+ url TEXT PRIMARY KEY, expires REAL NOT NULL, html BLOB NOT NULL
 );
 CREATE TABLE IF NOT EXISTS listing_aliases (
  url TEXT PRIMARY KEY, villa TEXT NOT NULL REFERENCES villas(id) ON DELETE CASCADE
@@ -106,6 +159,13 @@ CREATE TABLE IF NOT EXISTS viewing_confirmations (
 CREATE TABLE IF NOT EXISTS visit_contacts (
  proposal TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE,
  channel TEXT, thread TEXT, name TEXT, phone TEXT
+);
+CREATE TABLE IF NOT EXISTS visit_arrival_windows (
+ proposal TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE, end TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS chat_viewing_evidence (
+ proposal TEXT PRIMARY KEY REFERENCES proposals(id) ON DELETE CASCADE,
+ thread TEXT NOT NULL, message TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rejections (
  kind TEXT NOT NULL, subject TEXT NOT NULL, villa TEXT NOT NULL REFERENCES villas(id) ON DELETE CASCADE,
@@ -122,6 +182,8 @@ def uid(*parts):
 def connect(path):
     db = sqlite3.connect(path, timeout=20)
     db.row_factory = sqlite3.Row
+    # Messenger receipts can omit whitespace at the edges of the submitted text.
+    db.create_function("receipt_text",1,lambda body: body.strip() if body is not None else None,deterministic=True)
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
@@ -136,6 +198,11 @@ def connect(path):
                 db.execute(legacy_photo_limit.sub(f"slot BETWEEN 1 AND {PHOTO_LIMIT}",schema))
                 db.execute("INSERT INTO villa_photos SELECT * FROM villa_photos_previous")
                 db.execute("DROP TABLE villa_photos_previous")
+    if "revision" not in {r[1] for r in db.execute("PRAGMA table_info(villa_photos)")}:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "revision" not in {r[1] for r in db.execute("PRAGMA table_info(villa_photos)")}:
+                db.execute("ALTER TABLE villa_photos ADD COLUMN revision TEXT NOT NULL DEFAULT 'base'")
     if "description" not in [r[1] for r in db.execute("PRAGMA table_info(sources)")]:
         db.execute("ALTER TABLE sources ADD COLUMN description TEXT NOT NULL DEFAULT ''")
     if "requested" not in [r[1] for r in db.execute("PRAGMA table_info(sources)")]:
@@ -173,6 +240,7 @@ def connect(path):
             db.execute("BEGIN IMMEDIATE")
             if "return_to_excluded" not in {r[1] for r in db.execute("PRAGMA table_info(search_cards)")}:
                 db.execute("ALTER TABLE search_cards ADD COLUMN return_to_excluded INTEGER NOT NULL DEFAULT 0")
+    source_intake.initialize(db)
     return db
 
 def setting(db, key, default=""):
@@ -199,6 +267,8 @@ def phone_key(value):
     return re.sub(r"\D","",value or "")
 
 def telegram_recipient(value):
+    direct=re.fullmatch(r"https://web\.telegram\.org/([ak])/#([1-9]\d{0,15})",value or "")
+    if direct:return direct[0]
     match=re.fullmatch(r"https://t\.me/([a-z][a-z0-9_]{4,31})/?",value or "",re.I)
     if not match:return ""
     handle=match[1].lower()
@@ -261,6 +331,8 @@ def add_villa(db,data,initial=False):
     if initial and not data.get("alternative"):
         if setting(db,"search_version")=="2":review_candidate(db,vid,data)
         else:decide_listing(db,vid,data)
+    if initial and not data.get("alternative") and not str(data.get("source") or "").startswith("Предложение агента"):
+        source_intake.record(db,vid,now(),data.get("intake_source_url",""),data.get("intake_source_title") or data.get("source"))
     log(db,"Поиск",title[:150])
     return vid
 
@@ -591,7 +663,33 @@ def incoming_offer(db,channel,thread,vid,key,body):
                       AND visit NOT IN ('confirmed','confirmed_existing','reserved','recorded')""",(vid,))
     return vid
 
+def reconcile_manual_sends(db,message=None):
+    """Match a real outgoing bubble to the latest identical attempt in its villa and chat."""
+    rows=db.execute("""SELECT d.id,m.id FROM drafts d JOIN manual_replies r ON r.id=d.id
+        JOIN messages m ON m.channel=d.channel AND m.thread=d.thread AND m.villa=d.villa
+        WHERE m.direction='out' AND m.body=receipt_text(d.body) AND m.stamp>=d.stamp
+        AND (? IS NULL OR m.id=?) AND r.observed=''
+        AND d.state IN ('failed','expired','queued','armed','login_wait','uncertain')
+        AND NOT EXISTS (SELECT 1 FROM manual_replies used WHERE used.observed=m.id)
+        AND d.id=(SELECT last.id FROM drafts last JOIN manual_replies attempt ON attempt.id=last.id
+            WHERE last.channel=m.channel AND last.thread=m.thread AND last.villa=m.villa
+            AND receipt_text(last.body)=m.body AND last.stamp<=m.stamp ORDER BY last.stamp DESC,last.rowid DESC LIMIT 1)
+        ORDER BY m.stamp,m.rowid""",(message,message)).fetchall()
+    for draft_id,receipt in rows:
+        if db.execute("UPDATE manual_replies SET observed=? WHERE id=? AND observed=''",(receipt,draft_id)).rowcount:
+            db.execute("UPDATE drafts SET state='sent' WHERE id=?",(draft_id,))
+            confirmed_by_receipt(db,draft_id)
+
 def ingest(db,m,history=False):
+    key=_ingest(db,m,history)
+    if key and m["direction"] in ("in","out"):
+        from chat_viewings import reconcile_chat_viewings
+        row=db.execute("SELECT thread,villa FROM messages WHERE id=?",(key,)).fetchone()
+        if row and row["villa"]:
+            reconcile_chat_viewings(db,channel=m["channel"],thread=row["thread"])
+    return key
+
+def _ingest(db,m,history=False):
     channel=m["channel"]; thread=m["thread"].strip()
     if channel not in ("messenger","whatsapp","telegram") or m["direction"] not in ("in","out","unknown"): raise ValueError("Неизвестный канал или направление")
     if channel=="whatsapp" and re.fullmatch(r"[\d\s()+-]+",thread): thread=phone_key(thread)
@@ -630,7 +728,7 @@ def ingest(db,m,history=False):
     log(db,"Переписка","Получена реплика" if vid else "Требуется привязка реплики к вилле")
     if m["direction"]=="out":
         match=db.execute("""SELECT d.id,d.villa FROM manual_replies r JOIN drafts d ON r.id=d.id
-          WHERE d.channel=? AND d.thread=? AND d.body=? AND r.observed='' AND d.state IN ('inflight','sent','uncertain')
+          WHERE d.channel=? AND d.thread=? AND receipt_text(d.body)=? AND r.observed='' AND d.state IN ('inflight','sent','uncertain')
           AND julianday(?) BETWEEN julianday(d.stamp)-1./86400 AND julianday(r.expires)+2./1440
           ORDER BY d.stamp LIMIT 1""",(channel,thread,body,stamp)).fetchone()
         if match:
@@ -639,6 +737,8 @@ def ingest(db,m,history=False):
             db.execute("UPDATE messages SET villa=? WHERE id=?",(match["villa"],key))
             vid=match["villa"]
             confirmed_by_receipt(db,match["id"])
+        elif not str(m.get("external_id","")).startswith("panel-observed:"):
+            reconcile_manual_sends(db,key)
     if history or re.fullmatch(r'\[[^\]]{1,20}\]',body):return key
     if vid and db.execute("""SELECT 1 FROM villas v LEFT JOIN search_cards c ON c.villa=v.id
         WHERE v.id=? AND (v.manual_at>=? OR v.available='unsuitable' OR c.review='rejected')""",(vid,stamp)).fetchone():return key
@@ -682,6 +782,8 @@ def negotiate(db,vid,key,body,stamp,direction):
         already=db.execute("SELECT 1 FROM drafts WHERE villa=? AND purpose='Отказ от замены' AND thread=?",(vid,route["thread"])).fetchone()
         if not already:
             text="Thanks for offering! We were interested in this particular place, so we’ll pass on the other options for now. I’ll be in touch if our plans change."
+            if route["channel"]=="telegram" and search_profile.russian_telegram_post(v):
+                text="Спасибо за предложение! Нас интересовала именно эта вилла. Если планы изменятся, я напишу."
             if (unavailable or v["available"]=="unavailable") and setting(db,"paused")=="0":
                 from inbox import queue_reply
                 out=queue_reply(db,vid,route["channel"],route["thread"],text,uid("decline-alternative",vid,route["channel"],route["thread"]))

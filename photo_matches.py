@@ -1,5 +1,6 @@
 """Recognize repeated property galleries without combining sellers or chat histories."""
 import io
+import re
 from collections import defaultdict
 from functools import lru_cache
 
@@ -29,25 +30,40 @@ def index_missing(db,limit=80):
 
 
 @lru_cache(maxsize=2)
-def matches(rows):
+def photo_evidence(rows):
     # Four equal 32-bit bands find all fingerprints with <=3 changed bits.
     buckets=defaultdict(list)
     evidence=defaultdict(list)
     for vid,fingerprint,area,beds,shared in rows:
-        key=(area.casefold().strip(),beds,shared)
-        if not key[0] or not beds:continue
+        if not beds:continue
+        key=(beds,shared)
+        districts=frozenset(re.findall(r"[\w]+",(area or "").casefold()))
         parts=[(key,i,fingerprint[i:i+8]) for i in range(0,32,8)]
         nearby={entry for band in parts for entry in buckets[band]}
-        for other,old in nearby:
+        for other,old,previous_districts in nearby:
             if other==vid or bin(int(old,16)^int(fingerprint,16)).count("1")>3:continue
             pair=(other,vid)
-            examples=evidence[pair]
+            examples=evidence[(pair,bool(districts & previous_districts))]
             if len(examples)>=2:continue
             if all(bin(int(old,16)^int(a,16)).count("1")>12 and
                    bin(int(fingerprint,16)^int(b,16)).count("1")>12 for a,b in examples):
                 examples.append((old,fingerprint))
-        for band in parts:buckets[band].append((vid,fingerprint))
-    return [p for p,examples in evidence.items() if len(examples)>=2]
+        for band in parts:buckets[band].append((vid,fingerprint,districts))
+    return {pair:len(examples) for (pair,nearby_area),examples in evidence.items()
+            if nearby_area or len(examples)>=2}
+
+
+def matches(rows):
+    return [pair for pair,count in photo_evidence(rows).items() if count>=2]
+
+def matching_descriptions(villas):
+    groups=defaultdict(list)
+    for villa in villas:
+        words=re.findall(r"\w+",(villa.get("author_description") or "").casefold())
+        if len(words)>=25 and len(set(words))>=15:
+            groups[tuple(words)].append(villa["id"])
+    return {vid:[other for other in group if other!=vid]
+            for group in groups.values() if len(group)>1 for vid in group}
 
 
 def duplicate_cards(db):
@@ -55,14 +71,19 @@ def duplicate_cards(db):
         FROM photo_signatures p JOIN search_cards c ON c.villa=p.villa JOIN villas v ON v.id=p.villa
         WHERE p.signature!='' ORDER BY p.villa,p.slot"""))
     peers=defaultdict(set)
-    for a,b in matches(rows):
-        peers[a].add(b)
-        peers[b].add(a)
-    if not peers:return {}
+    candidates=defaultdict(dict)
+    areas={vid:(area or "").strip().casefold() for vid,_,area,_,_ in rows}
+    for (a,b),count in photo_evidence(rows).items():
+        candidates[a][b]=candidates[b][a]=count
+        if count>=2 and areas[a] and areas[a]==areas[b]:
+            peers[a].add(b)
+            peers[b].add(a)
+    if not peers:return {},candidates
     ranked=db.execute("""SELECT c.villa,c.review,f.villa AS favorite FROM search_cards c
-        LEFT JOIN favorites f ON c.villa=f.villa ORDER BY
+        LEFT JOIN favorites f ON c.villa=f.villa LEFT JOIN opened_listings o ON o.villa=c.villa ORDER BY
         CASE WHEN c.review IN ('contacted','thinking','rejected') OR f.villa IS NOT NULL THEN 0
-             WHEN c.review IN ('new','verify') THEN 1 WHEN c.review='yearly' THEN 2 ELSE 3 END,c.rowid""")
+             WHEN o.villa IS NOT NULL THEN 1 WHEN c.review IN ('new','verify') THEN 2
+             WHEN c.review='yearly' THEN 3 ELSE 4 END,c.rowid""")
     visible=set()
     hidden={}
     for vid,review,favorite in ranked:
@@ -70,4 +91,4 @@ def duplicate_cards(db):
         if representatives and not favorite and review in ('new','verify','yearly','excluded'):
             hidden[vid]=min(representatives)
         else:visible.add(vid)
-    return hidden
+    return hidden,candidates

@@ -70,21 +70,26 @@ function drawSearchProgress(p){
 let pollBusy=false;
 async function pollSearchProgress(){
   if(document.hidden||pollBusy||!s)return;
-  const requestedMode=mode,old=s.search_progress;
+  const requestedMode=mode,seq=++statusSequence;
   if(requestedMode==="demo")return;
   pollBusy=true;
   try{
-    const p=await req("/api/run-progress?mode="+requestedMode);
-    if(mode!==requestedMode||old!==s.search_progress)return;
+    const response=await req("/api/run-progress?mode="+requestedMode,{cache:"no-store"});
+    if(mode!==requestedMode||seq<appliedStatus)return;
+    const {refresh:chat,...p}=response,old=s.search_progress,oldChat=s.refresh;
+    appliedStatus=seq;
     // Apply a new interface at the list entrance without interrupting an open card or form.
     if(p.ui_revision&&p.ui_revision!==document.querySelector('meta[name="villa-ui-revision"]').content&&
        tab==="Подбор"&&reviewFilter==="new"&&window.scrollY===0&&
        !document.querySelector("dialog[open],details[open]")&&document.activeElement===document.body&&
        !startRequest&&!refreshRequest){location.reload();return}
-    s.search_progress=p;drawSearchProgress(p);
+    s.search_progress=p;s.paused=p.paused;s.run_id=p.run;drawSearchProgress(p);
     updateRunStatus(p);
+    if(chat&&!refreshRequest){s.refresh=chat;renderSync(chat);updateChatButton()}
     const changed=old && (old.run!==p.run||old.paused!==p.paused||old.finished!==p.finished||old.checked!==p.checked||old.channels?.length!==p.channels?.length||old.hit?.posts!==p.hit?.posts);
-    if(changed&&!document.querySelector("dialog[open]")&&(old.paused!==p.paused||["Подбор","Вся база","Задания"].includes(tab)))await load();
+    const chatDone=chat?.id&&!refreshPending(chat)&&(oldChat?.id!==chat.id||refreshPending(oldChat));
+    if(!document.querySelector("dialog[open],#view form:focus-within")&&
+       ((changed&&(old.paused!==p.paused||["Подбор","Вся база","Задания"].includes(tab)))||chatDone))await load();
   }catch{
     if(mode===requestedMode){
       const root=document.getElementById("run-progress");
@@ -95,3 +100,6 @@ async function pollSearchProgress(){
 }
 setInterval(pollSearchProgress,2200);
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)pollSearchProgress()});
+window.addEventListener("pageshow",pollSearchProgress);
+window.addEventListener("online",pollSearchProgress);
+window.addEventListener("focus",pollSearchProgress);
